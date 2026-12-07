@@ -1,0 +1,119 @@
+"""
+로컬 테스트: 카카오 서버 대신 '가짜 응답'을 끼워 넣고, 실제 MCP 클라이언트로 서버에 접속해 도구를 호출한다.
+실행: python tests/test_local.py   (서버를 직접 띄우고, 끝나면 내린다)
+"""
+import asyncio
+import json
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import uvicorn
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server  # noqa: E402
+
+KST = timezone(timedelta(hours=9))
+now = datetime.now(KST)
+recent = (now - timedelta(days=100)).isoformat()
+old = (now - timedelta(days=365 * 3)).isoformat()
+calls = []  # 호출 시각 기록 (동시 실행 확인용)
+
+
+async def fake_kakao(request: httpx.Request) -> httpx.Response:
+    q = request.url.params.get("query", "")
+    calls.append((time.perf_counter(), request.url.path, q))
+    assert request.headers.get("Authorization", "").startswith("KakaoAK"), "인증 헤더 누락"
+    if request.url.path.endswith("keyword.json") and "x" not in request.url.params:
+        if q in ("국립현대미술관 서울관", "국립현대미술관서울관"):
+            return httpx.Response(200, json={"documents": [{
+                "id": "0", "place_name": "국립현대미술관 서울", "x": "126.98", "y": "37.578",
+                "address_name": "서울 종로구 소격동 165"}]})
+        return httpx.Response(200, json={"documents": []})
+    if request.url.path.endswith("keyword.json"):
+        assert request.url.params["radius"] == "700", request.url.params["radius"]
+        assert q == "찻집", q
+        return httpx.Response(200, json={"documents": [
+            {"id": "1", "place_name": "티하우스 소격", "distance": "120", "category_name": "음식점 > 카페 > 전통찻집",
+             "address_name": "서울 종로구 소격동 10", "road_address_name": "서울 종로구 북촌로 1", "place_url": "http://place.map.kakao.com/1"},
+            {"id": "2", "place_name": "카페 어니언 안국점", "distance": "540", "category_name": "음식점 > 카페",
+             "address_name": "서울 종로구 계동 146-1", "place_url": "http://place.map.kakao.com/2"},
+            {"id": "3", "place_name": "느린찻집", "distance": "900", "category_name": "음식점 > 카페 > 전통찻집",
+             "address_name": "서울 종로구 삼청동 5", "place_url": "http://place.map.kakao.com/3"},
+        ]})
+    if request.url.path.endswith("/search/blog"):
+        place = q.rsplit(" ", 1)[0]  # '카페 어니언 안국점 계동' → '카페 어니언 안국점'
+        brand = place.replace("카페 ", "").replace(" 안국점", "")  # 실제 후기처럼 '어니언'으로만 부르는 경우
+        await asyncio.sleep(0.5)  # 일부러 느리게: 동시 실행이면 전체가 ~0.5초, 순서대로면 ~1.5초
+        if q.startswith("느린찻집"):
+            return httpx.Response(500)  # 실패 상황
+        return httpx.Response(200, json={"documents": [
+            {"title": f"<b>{brand}</b> 조용한 창가 자리", "contents": "말차 라떼가 진하고 &quot;조용&quot;해요", "datetime": recent, "url": "https://blog/a"},
+            {"title": f"{brand} 방문기", "contents": "체험단으로 방문했어요", "datetime": recent, "url": "https://blog/ad"},
+            {"title": f"{brand} 예전 후기", "contents": "오래된 글", "datetime": old, "url": "https://blog/old"},
+            {"title": "전혀 다른 가게 이야기", "contents": "엉뚱한 내용", "datetime": recent, "url": "https://blog/other"},
+        ]})
+    return httpx.Response(404)
+
+
+def run_server():
+    config = uvicorn.Config(server.mcp.streamable_http_app(), host="127.0.0.1", port=8765, log_level="warning")
+    uvicorn.Server(config).run()
+
+
+async def main():
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    server._TEST_TRANSPORT = httpx.MockTransport(fake_kakao)
+    threading.Thread(target=run_server, daemon=True).start()
+    await asyncio.sleep(1.5)
+
+    async with streamablehttp_client("http://127.0.0.1:8765/mcp") as (r, w, _):
+        async with ClientSession(r, w) as s:
+            await s.initialize()
+            tools = (await s.list_tools()).tools
+            print("도구 목록:", [t.name for t in tools])
+            print("입력 항목:", list(tools[0].inputSchema["properties"].keys()))
+
+            t0 = time.perf_counter()
+            res = await s.call_tool("find_spaces", {
+                "anchor": "국립현대미술관 서울관", "space_type": "카페", "minutes": 60,
+                "moods": ["조용한"], "purposes": ["말차"], "sort": "취향"})
+            elapsed = time.perf_counter() - t0
+            data = res.structuredContent or json.loads(res.content[0].text)
+            data = data.get("result", data)
+
+            c1, c2, c3 = data["candidates"]
+            checks = {
+                "상태 OK": data["status"] == "OK",
+                "말차 → 찻집 검색어": data["search"]["query"] == "찻집",
+                "60분 → 반경 700m": data["search"]["radius_m"] == 700,
+                "도보 120m → 2분 (120/67 올림)": c1["walk_min"] == 2,
+                "머물 시간 60-2*2=56분": c1["stay_min"] == 56,
+                "540m → 9분, 머물 42분": (c2["walk_min"], c2["stay_min"]) == (9, 42),
+                "협찬·2년 초과·다른 가게 글 제외 → 1건만": c1["valid_review_count"] == 1,
+                "제외 사유 집계": c1["excluded"] == {"older_than_2y": 1, "ad": 1, "not_about_place": 1},
+                "지점명 '카페 어니언 안국점' 후기 인식": c2["valid_review_count"] == 1,
+                "HTML 태그·기호 정리": "<b>" not in c1["reviews"][0]["title"] and '"조용"' in c1["reviews"][0]["snippet"],
+                "검색 실패 후보는 search_ok=False": c3["search_ok"] is False,
+                "블로그 검색 동시 실행 (<1.4초)": elapsed < 1.4,
+                "가장 가까운 곳": data["nearest"]["name"] == "티하우스 소격",
+            }
+            for k, v in checks.items():
+                print(("✅" if v else "❌"), k)
+            print(f"도구 1회 호출 시간: {elapsed:.2f}초 (가짜 응답 기준)")
+
+            bad = await s.call_tool("find_spaces", {"anchor": "없는장소123"})
+            bad_data = bad.structuredContent or json.loads(bad.content[0].text)
+            bad_data = bad_data.get("result", bad_data)
+            print(("✅" if bad_data["status"] == "ANCHOR_NOT_FOUND" else "❌"), "없는 장소 → ANCHOR_NOT_FOUND")
+            ok = all(checks.values()) and bad_data["status"] == "ANCHOR_NOT_FOUND"
+            print("\n결과:", "모두 통과" if ok else "실패 있음")
+            sys.exit(0 if ok else 1)
+
+
+asyncio.run(main())
