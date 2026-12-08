@@ -28,7 +28,11 @@ WALK_M_PER_MIN = 67          # 성인 평균 보행 속도 약 4km/h
 REVIEW_YEARS = 2             # 최근 2년 이내 글만 근거로 인정
 AD_WORDS = ("협찬", "체험단", "제공받아", "제공 받아", "원고료", "소정의", "지원받아", "지원 받아")
 TEA_WORDS = ("차", "티", "녹차", "홍차", "말차", "전통차")
-TYPE_TO_QUERY = {"카페": "카페", "서점": "서점", "갤러리": "갤러리", "공원": "공원", "식사": "맛집"}
+TYPE_TO_QUERY = {"카페": "카페", "서점": "서점", "갤러리": "갤러리", "공원": "공원", "식사": "맛집",
+                 "도서관": "도서관", "미술관": "미술관", "박물관": "박물관"}
+# 돈 없이 머물 수 있는 공간: 종류를 정하지 않았으면 이 네 가지를 한꺼번에 찾는다
+FREE_QUERIES = ["도서관", "공원", "미술관", "박물관"]
+FREE_FRIENDLY = {"공원", "도서관", "갤러리", "미술관", "박물관", "서점"}
 
 # 테스트에서 가짜 응답을 끼워 넣을 때만 쓰는 자리 (운영에서는 None)
 _TEST_TRANSPORT: httpx.AsyncBaseTransport | None = None
@@ -124,13 +128,36 @@ async def _find_anchor(client: httpx.AsyncClient, anchor: str) -> dict | None:
     return None
 
 
+def _cost_flags(texts: list[str]) -> dict:
+    joined = " ".join(texts)
+    free = bool(re.search(r"무료\s*(입장|관람|전시|이용)|입장료\s*(는|가)?\s*(없|무료)|무료로\s*(관람|입장|이용)", joined))
+    paid = bool(re.search(r"입장료|관람료|유료", joined)) and not free
+    return {"free": free, "paid": paid}
+
+
+def _cost_hint(category_full: str, flags: dict) -> str:
+    """비용 단서. 카카오는 가격 정보를 주지 않으므로 '카테고리'와 '후기 언급'으로만 판단하고, 근거 수준을 그대로 밝힌다."""
+    if any(k in category_full for k in ("도서관", "공원", "산책로", "광장", "쉼터")):
+        return "대체로 무료(공공 공간)"
+    if flags.get("free"):
+        return "후기에 무료 언급"
+    if flags.get("paid"):
+        return "후기에 입장료·유료 언급"
+    if any(k in category_full for k in ("서점", "책방")):
+        return "구경은 무료(구매 시 비용)"
+    if any(k in category_full for k in ("카페", "음식점", "술집")):
+        return "이용 시 비용(음료·식사)"
+    return "비용 확인 필요"
+
+
 async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime) -> dict:
     name = place["place_name"]
     dong = _dong_of(place.get("address_name", ""))
     query = f"{name} {dong}".strip()
     data = await _get(client, KAKAO_BLOG_URL, {"query": query, "size": 15, "sort": "accuracy"})
     if data is None:
-        return {"search_ok": False, "query": query, "reviews": [], "excluded": {}}
+        return {"search_ok": False, "query": query, "reviews": [], "valid_review_count": 0,
+                "excluded": {}, "_cost": {"free": False, "paid": False}}
 
     kept, excluded = [], {"older_than_2y": 0, "ad": 0, "not_about_place": 0}
     for d in data.get("documents", []):
@@ -151,21 +178,47 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime) ->
             "url": d.get("url", ""),
             "snippet": body[:160],
         })
+    cost = _cost_flags([k["title"] + " " + k["snippet"] for k in kept])
     return {"search_ok": True, "query": query, "reviews": kept[:4],
-            "valid_review_count": len(kept), "excluded": excluded}
+            "valid_review_count": len(kept), "excluded": excluded, "_cost": cost}
+
+
+def _plan_queries(space_type: str, purposes: list[str], free_only: bool) -> tuple[list[str], str | None]:
+    if not free_only:
+        return [_query_for(space_type, purposes)], None
+    if space_type in FREE_FRIENDLY:
+        return [TYPE_TO_QUERY[space_type]], None
+    note = None
+    if space_type in ("카페", "식사"):
+        note = f"{space_type}은(는) 보통 비용이 들어서, 돈 없이 머물 수 있는 공간(도서관·공원·미술관·박물관)으로 대신 찾았습니다."
+    return list(FREE_QUERIES), note
+
+
+async def _nearby(client: httpx.AsyncClient, queries: list[str], base: dict, radius: int) -> list[dict]:
+    results = await asyncio.gather(*(_get(client, KAKAO_LOCAL_URL, {
+        "query": q, "x": base["x"], "y": base["y"],
+        "radius": radius, "sort": "distance", "size": 15}) for q in queries))
+    merged: dict[str, dict] = {}
+    for r in results:
+        for d in (r or {}).get("documents", []):
+            merged.setdefault(d.get("id") or d.get("place_name"), d)
+    return sorted(merged.values(), key=lambda d: int(d.get("distance") or 0))
 
 
 # ---------------------------------------------------------------- 도구 본체
 async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
-                          moods: list[str], purposes: list[str], sort: str) -> dict:
+                          moods: list[str], purposes: list[str], sort: str,
+                          free_only: bool = False) -> dict:
     key = os.environ.get("KAKAO_REST_KEY", "").strip()
     if not key and _TEST_TRANSPORT is None:
         return {"status": "ERROR", "message": "서버에 KAKAO_REST_KEY 시크릿이 설정되지 않았습니다."}
+    if not (anchor or "").strip():
+        return {"status": "NEED_ANCHOR", "message": "기준 장소가 없습니다. 어느 장소 근처에서 찾을지 사용자에게 물어보세요."}
 
     now = datetime.now(KST)
     cutoff = now - timedelta(days=365 * REVIEW_YEARS)
     radius = _radius_for(minutes)
-    query = _query_for(space_type, purposes or [])
+    queries, note = _plan_queries(space_type, purposes or [], free_only)
     max_candidates = 5 if sort == "거리" else 10
 
     async with httpx.AsyncClient(
@@ -179,23 +232,16 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
                     "message": f"'{anchor}'의 위치를 찾지 못했습니다. 장소 이름을 다시 확인해 달라고 안내하세요."}
 
         radius_used = radius
-        nearby = await _get(client, KAKAO_LOCAL_URL, {
-            "query": query, "x": base["x"], "y": base["y"],
-            "radius": radius, "sort": "distance", "size": 15})
-        docs = (nearby or {}).get("documents", [])
+        docs = await _nearby(client, queries, base, radius)
         if not docs:  # 반경 안에 없으면 한 번만 넓혀 본다
             radius_used = min(radius * 2, 2000)
-            nearby = await _get(client, KAKAO_LOCAL_URL, {
-                "query": query, "x": base["x"], "y": base["y"],
-                "radius": radius_used, "sort": "distance", "size": 15})
-            docs = (nearby or {}).get("documents", [])
+            docs = await _nearby(client, queries, base, radius_used)
+        # 기준 장소 자기 자신은 후보에서 뺀다
+        docs = [d for d in docs if d.get("id") != base.get("id")][:max_candidates]
         if not docs:
             return {"status": "NO_PLACES",
                     "anchor": {"name": base["place_name"], "address": base.get("address_name", "")},
-                    "message": f"반경 {radius_used}m 안에서 '{query}'를 찾지 못했습니다."}
-
-        # 기준 장소 자기 자신은 후보에서 뺀다
-        docs = [d for d in docs if d.get("id") != base.get("id")][:max_candidates]
+                    "message": f"반경 {radius_used}m 안에서 {', '.join(queries)}을(를) 찾지 못했습니다."}
 
         # 핵심: 후보별 블로그 검색을 '동시에' 실행
         blogs = await asyncio.gather(*(_blog_for(client, d, cutoff) for d in docs))
@@ -205,6 +251,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         dist = int(d.get("distance") or 0)
         walk = math.ceil(dist / WALK_M_PER_MIN) if dist else 1
         stay = (minutes - walk * 2) if minutes is not None else None
+        cost = b.pop("_cost")
         candidates.append({
             "name": d["place_name"],
             "category": (d.get("category_name") or "").split(" > ")[-1],
@@ -213,6 +260,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
             "walk_min": walk,
             "stay_min": stay,
             "enough_time": (stay is None) or (stay >= 15),
+            "cost_hint": _cost_hint(d.get("category_name", ""), cost),
             "address": d.get("road_address_name") or d.get("address_name", ""),
             "place_url": d.get("place_url", ""),
             **b,
@@ -224,8 +272,9 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         "today": now.strftime("%Y-%m-%d"),
         "review_cutoff": cutoff.strftime("%Y-%m-%d"),
         "anchor": {"name": base["place_name"], "address": base.get("address_name", "")},
-        "search": {"query": query, "radius_m": radius_used, "sort": sort,
+        "search": {"queries": queries, "radius_m": radius_used, "sort": sort, "free_only": free_only,
                    "remaining_min": minutes, "moods": moods, "purposes": purposes},
+        "note": note,
         "nearest": {"name": nearest["name"], "walk_min": nearest["walk_min"]},
         "candidates": candidates,
     }
@@ -239,21 +288,25 @@ async def find_spaces(
     moods: list[str] | None = None,
     purposes: list[str] | None = None,
     sort: str = "취향",
+    free_only: bool = False,
 ) -> dict:
     """기준 장소 근처에서 남는 시간 동안 머물 공간 후보와, 후보별 최근 2년 이내 블로그 후기 근거를 한 번에 찾아 줍니다.
 
     사용자가 장소 추천을 원하면 이 도구를 정확히 한 번 호출하세요. 후보마다 후기 검색이 이미 끝난 상태로 돌아옵니다.
+    기준 장소를 모르면 이 도구를 부르지 말고 사용자에게 어디 근처인지 먼저 물어보세요.
     - anchor: 기준 장소 정식 명칭 (예: 국립현대미술관 서울관)
-    - space_type: 카페, 서점, 갤러리, 공원, 식사, 기타 중 하나
+    - space_type: 카페, 서점, 갤러리, 공원, 도서관, 미술관, 박물관, 식사, 기타 중 하나
     - minutes: 남는 시간(분). 모르면 비워 둠
     - moods: 원하는 분위기 단어 목록 (예: ["조용한", "창가"])
     - purposes: 원하는 메뉴나 목적 (예: ["말차"], ["책 읽기"])
     - sort: "취향"(기본) 또는 "거리"
-    반환값의 candidates에는 거리, 도보 시간(walk_min), 머물 수 있는 시간(stay_min), 카카오맵 링크,
-    그리고 2년 지난 글·협찬 글·다른 장소 글을 이미 걸러낸 reviews가 들어 있습니다.
-    reviews에 없는 내용은 절대 지어내지 마세요.
+    - free_only: 사용자가 돈 없이, 무료로, 돈 안 쓰고, 비용 부담 없이 머물 곳을 원하면 true.
+      종류를 정하지 않았으면 도서관·공원·미술관·박물관을 함께 찾습니다.
+    반환값의 candidates에는 거리, 도보 시간(walk_min), 머물 수 있는 시간(stay_min), 비용 단서(cost_hint),
+    카카오맵 링크, 그리고 2년 지난 글·협찬 글·다른 장소 글을 이미 걸러낸 reviews가 들어 있습니다.
+    cost_hint는 확정 가격이 아니라 단서이니 그 수준 그대로 전달하세요. reviews에 없는 내용은 절대 지어내지 마세요.
     """
-    return await run_find_spaces(anchor, space_type, minutes, moods or [], purposes or [], sort)
+    return await run_find_spaces(anchor, space_type, minutes, moods or [], purposes or [], sort, free_only)
 
 
 if __name__ == "__main__":

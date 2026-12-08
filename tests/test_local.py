@@ -33,6 +33,20 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
                 "id": "0", "place_name": "국립현대미술관 서울", "x": "126.98", "y": "37.578",
                 "address_name": "서울 종로구 소격동 165"}]})
         return httpx.Response(200, json={"documents": []})
+    if request.url.path.endswith("keyword.json") and q in ("도서관", "공원", "미술관", "박물관"):
+        free_docs = {
+            "도서관": [{"id": "11", "place_name": "정독도서관", "distance": "650", "category_name": "사회,공공기관 > 도서관 > 공공도서관",
+                       "address_name": "서울 종로구 화동 2", "place_url": "http://place.map.kakao.com/11"}],
+            "공원": [{"id": "12", "place_name": "송현녹지광장", "distance": "300", "category_name": "여행 > 공원",
+                     "address_name": "서울 종로구 송현동 48-9", "place_url": "http://place.map.kakao.com/12"}],
+            "미술관": [{"id": "0", "place_name": "국립현대미술관 서울", "distance": "0", "category_name": "문화,예술 > 미술관",
+                       "address_name": "서울 종로구 소격동 165", "place_url": "http://place.map.kakao.com/0"},
+                      {"id": "13", "place_name": "학고재", "distance": "200", "category_name": "문화,예술 > 미술관",
+                       "address_name": "서울 종로구 소격동 70", "place_url": "http://place.map.kakao.com/13"}],
+            "박물관": [{"id": "13", "place_name": "학고재", "distance": "200", "category_name": "문화,예술 > 미술관",
+                       "address_name": "서울 종로구 소격동 70", "place_url": "http://place.map.kakao.com/13"}],
+        }
+        return httpx.Response(200, json={"documents": free_docs[q]})
     if request.url.path.endswith("keyword.json"):
         assert request.url.params["radius"] == "700", request.url.params["radius"]
         assert q == "찻집", q
@@ -51,7 +65,7 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
         if q.startswith("느린찻집"):
             return httpx.Response(500)  # 실패 상황
         return httpx.Response(200, json={"documents": [
-            {"title": f"<b>{brand}</b> 조용한 창가 자리", "contents": "말차 라떼가 진하고 &quot;조용&quot;해요", "datetime": recent, "url": "https://blog/a"},
+            {"title": f"<b>{brand}</b> 조용한 창가 자리", "contents": ("무료 관람 가능한 전시" if brand == "학고재" else "말차 라떼가 진하고 &quot;조용&quot;해요"), "datetime": recent, "url": "https://blog/a"},
             {"title": f"{brand} 방문기", "contents": "체험단으로 방문했어요", "datetime": recent, "url": "https://blog/ad"},
             {"title": f"{brand} 예전 후기", "contents": "오래된 글", "datetime": old, "url": "https://blog/old"},
             {"title": "전혀 다른 가게 이야기", "contents": "엉뚱한 내용", "datetime": recent, "url": "https://blog/other"},
@@ -90,7 +104,8 @@ async def main():
             c1, c2, c3 = data["candidates"]
             checks = {
                 "상태 OK": data["status"] == "OK",
-                "말차 → 찻집 검색어": data["search"]["query"] == "찻집",
+                "말차 → 찻집 검색어": data["search"]["queries"] == ["찻집"],
+                "카페 비용 단서": c1["cost_hint"] == "이용 시 비용(음료·식사)",
                 "60분 → 반경 700m": data["search"]["radius_m"] == 700,
                 "도보 120m → 2분 (120/67 올림)": c1["walk_min"] == 2,
                 "머물 시간 60-2*2=56분": c1["stay_min"] == 56,
@@ -107,13 +122,36 @@ async def main():
                 print(("✅" if v else "❌"), k)
             print(f"도구 1회 호출 시간: {elapsed:.2f}초 (가짜 응답 기준)")
 
+            free = await s.call_tool("find_spaces", {"anchor": "국립현대미술관 서울관", "space_type": "카페",
+                                                     "minutes": 60, "free_only": True})
+            fd = free.structuredContent or json.loads(free.content[0].text)
+            fd = fd.get("result", fd)
+            names = [c["name"] for c in fd["candidates"]]
+            hints = {c["name"]: c["cost_hint"] for c in fd["candidates"]}
+            free_checks = {
+                "무료: 도서관·공원·미술관·박물관 동시 검색": fd["search"]["queries"] == ["도서관", "공원", "미술관", "박물관"],
+                "무료: 카페 요청이면 대신 찾았다고 안내": bool(fd["note"]) and "대신" in fd["note"],
+                "무료: 중복(학고재) 제거 + 기준장소 제외 + 거리순": names == ["학고재", "송현녹지광장", "정독도서관"],
+                "무료: 공원·도서관 = 공공 공간": hints["송현녹지광장"] == hints["정독도서관"] == "대체로 무료(공공 공간)",
+                "무료: 미술관은 후기 근거로만 무료 표시": hints["학고재"] == "후기에 무료 언급",
+            }
+            for k, v in free_checks.items():
+                print(("✅" if v else "❌"), k)
+            checks.update(free_checks)
+
+            noanchor = await s.call_tool("find_spaces", {"anchor": ""})
+            na = noanchor.structuredContent or json.loads(noanchor.content[0].text)
+            na = na.get("result", na)
+            print(("✅" if na["status"] == "NEED_ANCHOR" else "❌"), "기준 장소 없음 → NEED_ANCHOR (되묻기)")
+            checks["need_anchor"] = na["status"] == "NEED_ANCHOR"
+
             bad = await s.call_tool("find_spaces", {"anchor": "없는장소123"})
             bad_data = bad.structuredContent or json.loads(bad.content[0].text)
             bad_data = bad_data.get("result", bad_data)
             print(("✅" if bad_data["status"] == "ANCHOR_NOT_FOUND" else "❌"), "없는 장소 → ANCHOR_NOT_FOUND")
             ok = all(checks.values()) and bad_data["status"] == "ANCHOR_NOT_FOUND"
             print("\n결과:", "모두 통과" if ok else "실패 있음")
-            sys.exit(0 if ok else 1)
+            return ok
 
 
-asyncio.run(main())
+sys.exit(0 if asyncio.run(main()) else 1)
