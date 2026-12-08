@@ -35,6 +35,13 @@ KAKAO_LOCAL_URL = "https://dapi.kakao.com/v2/local/search/keyword.json"
 KAKAO_BLOG_URL = "https://dapi.kakao.com/v2/search/blog"
 
 WALK_M_PER_MIN = 67          # 성인 평균 보행 속도 약 4km/h
+DETOUR_FACTOR = 1.3          # 카카오 거리는 직선거리 → 실제 걷는 길은 대략 1.2~1.3배 (Levinson & El-Geneidy 2009 참고, 보정값)
+MIN_CANDIDATES = 3           # 쓸 만한 후보가 이보다 적으면 반경을 한 번 넓힌다
+MAX_RADIUS = 2000
+# 사람이 머물 수 없는 무인 시설: 서버에서 미리 뺀다
+UNSTAFFED_WORDS = ("스마트도서관", "무인", "대출기", "반납", "도서자판기", "예약도서")
+OUTDOOR_WORDS = ("공원", "마당", "광장", "숲", "산책로", "정원", "놀이터")
+CLOSED_MONDAY_TYPES = ("미술관", "박물관", "갤러리", "전시")
 REVIEW_YEARS = 2             # 최근 2년 이내 글만 근거로 인정
 AD_WORDS = ("협찬", "체험단", "제공받아", "제공 받아", "원고료", "소정의", "지원받아", "지원 받아")
 TEA_WORDS = ("차", "티", "녹차", "홍차", "말차", "전통차")
@@ -306,6 +313,35 @@ def _plan_queries(space_type: str, purposes: list[str], free_only: bool) -> tupl
     return list(FREE_QUERIES), note
 
 
+def _unstaffed(doc: dict) -> bool:
+    name = _norm(doc.get("place_name", ""))
+    return any(_norm(w) in name for w in UNSTAFFED_WORDS)
+
+
+def _setting(doc: dict) -> str:
+    """실내/실외 구분: 공원·광장류는 실외, 나머지는 실내로 본다."""
+    text = (doc.get("category_name") or "") + " " + (doc.get("place_name") or "")
+    return "실외" if any(w in text for w in OUTDOOR_WORDS) else "실내"
+
+
+def _walk_min(distance_m: int) -> int:
+    return max(1, math.ceil(distance_m * DETOUR_FACTOR / WALK_M_PER_MIN)) if distance_m else 1
+
+
+def _time_cautions(now: datetime, categories: list[str]) -> list[str]:
+    """서버가 만든 고정 문구만 넣는다(외부 글 없음)."""
+    notes = []
+    if now.weekday() == 0 and any(any(t in c for t in CLOSED_MONDAY_TYPES) for c in categories):
+        notes.append("월요일은 쉬는 미술관·박물관이 많아요")
+    if now.hour >= 18 or now.hour < 9:
+        notes.append("지금 시간에는 공공시설 운영이 끝났을 수 있어요")
+    return notes
+
+
+def _season(now: datetime) -> str:
+    return {12: "겨울", 1: "겨울", 2: "겨울", 6: "여름", 7: "여름", 8: "여름"}.get(now.month, "봄가을")
+
+
 async def _nearby(client: httpx.AsyncClient, queries: list[str], base: dict, radius: int) -> list[dict]:
     results = await asyncio.gather(*(_get(client, KAKAO_LOCAL_URL, {
         "query": q, "x": base["x"], "y": base["y"],
@@ -363,13 +399,18 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
             return {"status": "ANCHOR_NOT_FOUND",
                     "message": "입력한 기준 장소의 위치를 찾지 못했습니다."}
 
+        def usable(found: list[dict]) -> tuple[list[dict], int]:
+            # 기준 장소 자기 자신과 무인 시설은 후보에서 뺀다
+            others = [d for d in found if d.get("id") != base.get("id")]
+            kept = [d for d in others if not _unstaffed(d)]
+            return kept, len(others) - len(kept)
+
         radius_used = radius
-        docs = await _nearby(client, queries, base, radius)
-        if not docs:  # 반경 안에 없으면 한 번만 넓혀 본다
-            radius_used = min(radius * 2, 2000)
-            docs = await _nearby(client, queries, base, radius_used)
-        # 기준 장소 자기 자신은 후보에서 뺀다
-        docs = [d for d in docs if d.get("id") != base.get("id")][:max_candidates]
+        docs, excluded = usable(await _nearby(client, queries, base, radius))
+        if len(docs) < MIN_CANDIDATES and radius < MAX_RADIUS:  # 쓸 만한 곳이 적으면 한 번만 넓혀 본다
+            radius_used = min(radius * 2, MAX_RADIUS)
+            docs, excluded = usable(await _nearby(client, queries, base, radius_used))
+        docs = docs[:max_candidates]
         if not docs:
             return {"status": "NO_PLACES",
                     "anchor": {"name": _safe_label(base.get("place_name", "")), "address": _safe_label(base.get("address_name", ""), 80)},
@@ -383,13 +424,14 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     candidates = []
     for d, b in zip(docs, blogs):
         dist = int(d.get("distance") or 0)
-        walk = math.ceil(dist / WALK_M_PER_MIN) if dist else 1
+        walk = _walk_min(dist)
         stay = (minutes - walk * 2) if minutes is not None else None
         cost = b.pop("_cost")
         candidates.append({
             "name": _safe_label(d.get("place_name", "")),
             "category": _safe_label((d.get("category_name") or "").split(" > ")[-1], 30),
             "distance_m": dist,
+            "setting": _setting(d),
             "walk_min": walk,
             "stay_min": stay,
             "enough_time": (stay is None) or (stay >= 15),
@@ -408,8 +450,11 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         "today": now.strftime("%Y-%m-%d"),
         "review_cutoff": cutoff.strftime("%Y-%m-%d"),
         "anchor": {"name": _safe_label(base.get("place_name", ""))},
+        "season": _season(now),
+        "time_cautions": _time_cautions(now, [c["category"] for c in candidates]),
         "search": {"queries": queries, "radius_m": radius_used, "sort": sort, "free_only": free_only,
-                   "remaining_min": minutes},
+                   "remaining_min": minutes, "walk_basis": "직선거리×1.3 보정, 분당 67m",
+                   "excluded_unstaffed": excluded},
         "note": note,
         "nearest": {"name": nearest["name"], "walk_min": nearest["walk_min"]},
         "candidates": candidates,

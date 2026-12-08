@@ -38,7 +38,9 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"documents": []})
     if request.url.path.endswith("keyword.json") and q in ("도서관", "공원", "미술관", "박물관"):
         free_docs = {
-            "도서관": [{"id": "11", "place_name": "정독도서관", "distance": "650", "category_name": "사회,공공기관 > 도서관 > 공공도서관",
+            "도서관": [{"id": "10", "place_name": "종로구 스마트도서관", "distance": "100", "category_name": "사회,공공기관 > 도서관",
+                       "address_name": "서울 종로구 소격동 1", "place_url": "http://place.map.kakao.com/10"},
+                      {"id": "11", "place_name": "정독도서관", "distance": "650", "category_name": "사회,공공기관 > 도서관 > 공공도서관",
                        "address_name": "서울 종로구 화동 2", "place_url": "http://place.map.kakao.com/11"}],
             "공원": [{"id": "12", "place_name": "송현녹지광장", "distance": "300", "category_name": "여행 > 공원",
                      "address_name": "서울 종로구 송현동 48-9", "place_url": "http://place.map.kakao.com/12"}],
@@ -50,6 +52,11 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
                        "address_name": "서울 종로구 소격동 70", "place_url": "http://place.map.kakao.com/13"}],
         }
         return httpx.Response(200, json={"documents": free_docs[q]})
+    if request.url.path.endswith("keyword.json") and q == "서점":
+        radius = int(request.url.params.get("radius", "0"))
+        shops = [{"id": f"5{i}", "place_name": f"동네서점{i}", "distance": str(300 + i * 400), "category_name": "문화,예술 > 서점",
+                  "address_name": "서울 종로구 계동 1", "place_url": f"http://place.map.kakao.com/5{i}"} for i in range(3)]
+        return httpx.Response(200, json={"documents": [d for d in shops if int(d["distance"]) <= radius]})
     if request.url.path.endswith("keyword.json"):
         return httpx.Response(200, json={"documents": [
             {"id": "1", "place_name": "티하우스 소격", "distance": "120", "category_name": "음식점 > 카페 > 전통찻집",
@@ -118,9 +125,11 @@ async def main():
                 "말차 → 찻집 검색어": data["search"]["queries"] == ["찻집"],
                 "카페 비용 단서(후기에 입장료 언급이 있어도 음료 비용)": c1["cost_hint"] == "이용 시 비용(음료·식사)",
                 "60분 → 반경 700m": data["search"]["radius_m"] == 700,
-                "도보 120m → 2분 (120/67 올림)": c1["walk_min"] == 2,
-                "머물 시간 60-2*2=56분": c1["stay_min"] == 56,
-                "540m → 9분, 머물 42분": (c2["walk_min"], c2["stay_min"]) == (9, 42),
+                "도보 120m×1.3 → 3분 (156/67 올림)": c1["walk_min"] == 3,
+                "머물 시간 60-3*2=54분": c1["stay_min"] == 54,
+                "540m×1.3 → 11분, 머물 38분": (c2["walk_min"], c2["stay_min"]) == (11, 38),
+                "카페는 실내": c1["setting"] == "실내",
+                "계절·시간 주의 필드": data["season"] in ("겨울", "여름", "봄가을") and isinstance(data["time_cautions"], list),
                 "협찬·2년 초과·지시문 글 제외(근거 2건만 남음)": c1["valid_review_count"] == 2 and not any(r["url"].endswith(("/ad", "/old", "/inj1", "/inj2", "/inj3")) for r in c1["reviews"]),
                 "결과 크기 6KB 미만": len(json.dumps(data, ensure_ascii=False).encode()) < 6000,
                 "장소명 없는 글은 버리지 않고 약한 근거로 표시": (c1["valid_review_count"], c1["named_review_count"]) == (2, 1),
@@ -157,10 +166,28 @@ async def main():
                 "무료: 중복(학고재) 제거 + 기준장소 제외 + 거리순": names == ["학고재", "송현녹지광장", "정독도서관"],
                 "무료: 공원·도서관 = 공공 공간": hints["송현녹지광장"] == hints["정독도서관"] == "대체로 무료(공공 공간)",
                 "무료: 미술관은 후기 근거로만 무료 표시": hints["학고재"] == "후기에 무료 언급",
+                "무료: 무인 스마트도서관은 서버에서 제외": "종로구 스마트도서관" not in names and fd["search"]["excluded_unstaffed"] == 1,
+                "무료: 광장=실외, 도서관=실내": {c["name"]: c["setting"] for c in fd["candidates"]} == {"학고재": "실내", "송현녹지광장": "실외", "정독도서관": "실내"},
             }
             for k, v in free_checks.items():
                 print(("✅" if v else "❌"), k)
             checks.update(free_checks)
+
+            few = await s.call_tool("find_spaces", {"anchor": "국립현대미술관 서울관", "space_type": "서점", "minutes": 60})
+            fw = few.structuredContent or json.loads(few.content[0].text)
+            fw = fw.get("result", fw)
+            from datetime import datetime as _dt
+            mon_night = _dt(2026, 12, 7, 19, 0, tzinfo=server.KST)   # 월요일 저녁
+            tue_noon = _dt(2026, 12, 8, 12, 0, tzinfo=server.KST)
+            extra = {
+                "후보가 3곳 미만이면 반경을 넓힘(700→1400m, 3곳 확보)": fw["search"]["radius_m"] == 1400 and len(fw["candidates"]) == 3,
+                "월요일 저녁 + 미술관 → 주의 2개": len(server._time_cautions(mon_night, ["미술관"])) == 2,
+                "화요일 낮 → 주의 없음": server._time_cautions(tue_noon, ["미술관"]) == [],
+                "12월 = 겨울": server._season(tue_noon) == "겨울",
+            }
+            for k, v in extra.items():
+                print(("✅" if v else "❌"), k)
+            checks.update(extra)
 
             noanchor = await s.call_tool("find_spaces", {"anchor": ""})
             na = noanchor.structuredContent or json.loads(noanchor.content[0].text)
