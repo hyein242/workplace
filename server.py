@@ -1,5 +1,5 @@
 """
-틈이(Teumi) MCP 서버
+틈플(Teumple) MCP 서버 — 틈새 시간 + Place
 - 도구 1개: find_spaces
 - 하는 일: 기준 장소 좌표 찾기 → 주변 후보 검색 → 후보별 블로그 후기를 '동시에' 검색
            → 최근 2년·협찬 필터 → 도보/머물 시간 계산 → 에이전트가 고를 수 있게 정리해서 반환
@@ -38,8 +38,8 @@ FREE_FRIENDLY = {"공원", "도서관", "갤러리", "미술관", "박물관", "
 _TEST_TRANSPORT: httpx.AsyncBaseTransport | None = None
 
 mcp = FastMCP(
-    name="teumi",
-    instructions="틈이: 약속 사이 남는 시간에 기준 장소 근처 공간을 찾아 주는 도구 서버",
+    name="teumple",
+    instructions="틈플(틈새 시간 + Place): 약속 사이 붕 뜬 시간에, 돈을 쓰지 않아도 되는 곳까지 포함해 기준 장소 근처 머물 곳을 찾아 주는 도구 서버",
     host="0.0.0.0",
     port=int(os.environ.get("MCP_PORT", "8000")),
     stateless_http=True,
