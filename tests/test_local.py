@@ -68,7 +68,7 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
         if q.startswith("느린찻집"):
             return httpx.Response(500)  # 실패 상황
         return httpx.Response(200, json={"documents": [
-            {"title": f"<b>{brand}</b> 조용한 창가 자리", "contents": ("무료 관람 가능한 전시" if brand == "학고재" else "말차 라떼가 진하고 &quot;조용&quot;해요"), "datetime": recent, "url": "https://blog/a"},
+            {"title": f"<b>{brand}</b> 조용한 창가 자리", "contents": ("무료 관람 가능한 전시" if brand == "학고재" else "말차 라떼가 진하고 &quot;조용&quot;해요. 옆 미술관 입장료는 4천원"), "datetime": recent, "url": "https://blog/a"},
             {"title": f"{brand} 방문기", "contents": "체험단으로 방문했어요", "datetime": recent, "url": "https://blog/ad"},
             {"title": f"{brand} 예전 후기", "contents": "오래된 글", "datetime": old, "url": "https://blog/old"},
             {"title": "전혀 다른 가게 이야기", "contents": "엉뚱한 내용", "datetime": recent, "url": "https://blog/other"},
@@ -116,12 +116,13 @@ async def main():
             checks = {
                 "상태 OK": data["status"] == "OK",
                 "말차 → 찻집 검색어": data["search"]["queries"] == ["찻집"],
-                "카페 비용 단서": c1["cost_hint"] == "이용 시 비용(음료·식사)",
+                "카페 비용 단서(후기에 입장료 언급이 있어도 음료 비용)": c1["cost_hint"] == "이용 시 비용(음료·식사)",
                 "60분 → 반경 700m": data["search"]["radius_m"] == 700,
                 "도보 120m → 2분 (120/67 올림)": c1["walk_min"] == 2,
                 "머물 시간 60-2*2=56분": c1["stay_min"] == 56,
                 "540m → 9분, 머물 42분": (c2["walk_min"], c2["stay_min"]) == (9, 42),
-                "협찬·2년 초과·지시문 글 제외": c1["excluded"] == {"older_than_2y": 1, "ad": 1, "suspicious_text": 3},
+                "협찬·2년 초과·지시문 글 제외(근거 2건만 남음)": c1["valid_review_count"] == 2 and not any(r["url"].endswith(("/ad", "/old", "/inj1", "/inj2", "/inj3")) for r in c1["reviews"]),
+                "결과 크기 6KB 미만": len(json.dumps(data, ensure_ascii=False).encode()) < 6000,
                 "장소명 없는 글은 버리지 않고 약한 근거로 표시": (c1["valid_review_count"], c1["named_review_count"]) == (2, 1),
                 "장소명 나온 글이 앞에 정렬": c1["reviews"][0]["mentions_place"] is True and c1["reviews"][-1]["mentions_place"] is False,
                 "지점명 '카페 어니언 안국점' 후기 인식": c2["named_review_count"] == 1,

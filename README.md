@@ -46,6 +46,6 @@
 
 ```bash
 pip install -r requirements.txt uvicorn
-python tests/test_local.py       # 가짜 카카오 응답으로 34개 항목 점검
+python tests/test_local.py       # 가짜 카카오 응답으로 35개 항목 점검
 python tests/test_injection.py   # 입력값 주입 공격 13개 항목 점검
 ```

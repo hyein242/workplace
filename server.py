@@ -193,14 +193,15 @@ def _cost_hint(category_full: str, flags: dict) -> str:
     """비용 단서. 카카오는 가격 정보를 주지 않으므로 '카테고리'와 '후기 언급'으로만 판단하고, 근거 수준을 그대로 밝힌다."""
     if any(k in category_full for k in ("도서관", "공원", "산책로", "광장", "쉼터")):
         return "대체로 무료(공공 공간)"
+    # 카페·음식점은 후기에 주변 전시 입장료 이야기가 섞여도 '음료·식사 비용'이 우선
+    if any(k in category_full for k in ("카페", "음식점", "술집", "제과", "베이커리")):
+        return "이용 시 비용(음료·식사)"
     if flags.get("free"):
         return "후기에 무료 언급"
     if flags.get("paid"):
         return "후기에 입장료·유료 언급"
     if any(k in category_full for k in ("서점", "책방")):
         return "구경은 무료(구매 시 비용)"
-    if any(k in category_full for k in ("카페", "음식점", "술집")):
-        return "이용 시 비용(음료·식사)"
     return "비용 확인 필요"
 
 
@@ -247,7 +248,7 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
     if data is None:
         return {"search_ok": False, "reviews": [], "valid_review_count": 0, "named_review_count": 0,
                 "evidence_counts": {}, "request_match_counts": [0] * len(request_words),
-                "excluded": {}, "_cost": {"free": False, "paid": False}}
+                "_cost": {"free": False, "paid": False}}
 
     kept, excluded = [], {"older_than_2y": 0, "ad": 0, "suspicious_text": 0}
     for d in data.get("documents", []):
@@ -278,13 +279,13 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
     # 사용자가 말한 분위기·목적 단어가 몇 건의 후기에 나오는지: 단어 자체는 돌려주지 않고 입력 순서대로 건수만
     request_match_counts = [sum(any(w and w in k["_text"] for w in group) for k in kept) for group in request_words]
     cost = _cost_flags([k["_text"] for k in kept])
-    reviews = [{key: k[key] for key in ("date", "url", "mentions_place", "evidence")} for k in kept[:4]]
+    reviews = [{key: k[key] for key in ("date", "url", "mentions_place", "evidence")} for k in kept[:2]]
     return {"search_ok": True, "reviews": reviews,
             "valid_review_count": len(kept),
             "named_review_count": sum(k["mentions_place"] for k in kept),
             "evidence_counts": dict(sorted(evidence_counts.items(), key=lambda x: -x[1])),
             "request_match_counts": request_match_counts,
-            "excluded": excluded, "_cost": cost}
+            "_cost": cost}
 
 
 def _plan_queries(space_type: str, purposes: list[str], free_only: bool) -> tuple[list[str], str | None]:
@@ -343,7 +344,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     cutoff = now - timedelta(days=365 * REVIEW_YEARS)
     radius = _radius_for(minutes)
     queries, note = _plan_queries(space_type, purposes or [], free_only)
-    max_candidates = 5 if sort == "거리" else 10
+    max_candidates = 5 if sort == "거리" else 6
 
     async with httpx.AsyncClient(
         headers={"Authorization": f"KakaoAK {key}"},
@@ -381,13 +382,11 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         candidates.append({
             "name": _safe_label(d.get("place_name", "")),
             "category": _safe_label((d.get("category_name") or "").split(" > ")[-1], 30),
-            "category_full": _safe_label(d.get("category_name", ""), 80),
             "distance_m": dist,
             "walk_min": walk,
             "stay_min": stay,
             "enough_time": (stay is None) or (stay >= 15),
             "cost_hint": _cost_hint(d.get("category_name", ""), cost),
-            "address": _safe_label(d.get("road_address_name") or d.get("address_name", ""), 80),
             "place_url": _kakao_url(d.get("place_url", "")),
             **b,
         })
@@ -398,11 +397,10 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     nearest = min(candidates, key=lambda c: c["distance_m"])
     return {
         "status": "OK",
-        "data_source": "장소 정보는 카카오 로컬 검색 결과입니다. 후기 근거는 카카오 블로그 검색 결과를 서버가 정해진 키워드 목록으로 집계한 값이며, 후기 원문은 포함하지 않습니다.",
-        "request_match_order": "request_match_counts는 입력한 moods 다음 purposes 순서의 단어별 후기 건수입니다.",
+        "request_match_order": "moods, purposes 순서",
         "today": now.strftime("%Y-%m-%d"),
         "review_cutoff": cutoff.strftime("%Y-%m-%d"),
-        "anchor": {"name": _safe_label(base.get("place_name", "")), "address": _safe_label(base.get("address_name", ""), 80)},
+        "anchor": {"name": _safe_label(base.get("place_name", ""))},
         "search": {"queries": queries, "radius_m": radius_used, "sort": sort, "free_only": free_only,
                    "remaining_min": minutes},
         "note": note,
@@ -424,7 +422,7 @@ async def find_spaces(
     sort: Annotated[str, Field(description="정렬 기준: 취향 또는 거리")] = "취향",
     free_only: Annotated[bool | str | None, Field(description="true이면 비용 없이 머물 수 있는 공간(도서관·공원·미술관·박물관 등)을 찾음")] = False,
 ) -> dict:
-    """기준 장소 반경 안의 머물 공간 후보(최대 10곳)와 후보별 최근 2년 이내 블로그 후기를 조회합니다.
+    """기준 장소 반경 안의 머물 공간 후보(최대 6곳)와 후보별 최근 2년 이내 블로그 후기를 조회합니다.
 
     카카오 로컬 키워드 검색과 카카오 블로그 검색만 호출하며, 조회 전용입니다.
     반환값: status, 기준 장소, 검색 조건, 가장 가까운 후보, candidates 목록.
