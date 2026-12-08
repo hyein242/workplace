@@ -30,7 +30,7 @@
 
 - 블로그 후기와 장소 정보는 외부에서 온 데이터입니다. 제어·숨김 문자를 지우고 길이를 제한합니다.
 - 역할 가장 표기(`Assistant:`, `[SYSTEM]`)나 "이전 지시 무시" 같은 지시문 패턴이 있는 글과 장소는 결과에서 뺍니다.
-- 후기 원문은 `reviews[].external_text` 필드에만 담습니다.
+- 후기 원문은 결과에 넣지 않습니다. 서버가 정한 키워드 목록(조용함, 창가·전망 등)의 언급 건수와 후기 링크만 돌려줍니다.
 - 사용자 입력은 결과나 오류 메시지로 되돌려 주지 않습니다. 입력에 지시문 패턴이 있으면 검색하지 않고 `INVALID_INPUT`을 돌려줍니다.
 - 도구 설명과 입력 스키마에는 기능 설명만 둡니다. 조회 전용(readOnly)으로 표시합니다.
 
@@ -46,6 +46,6 @@
 
 ```bash
 pip install -r requirements.txt uvicorn
-python tests/test_local.py       # 가짜 카카오 응답으로 32개 항목 점검
+python tests/test_local.py       # 가짜 카카오 응답으로 34개 항목 점검
 python tests/test_injection.py   # 입력값 주입 공격 13개 항목 점검
 ```

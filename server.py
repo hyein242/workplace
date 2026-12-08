@@ -96,6 +96,7 @@ def _suspicious(text: str) -> bool:
 def _safe_label(text: str, limit: int = 60) -> str:
     """장소명·주소·카테고리처럼 짧은 외부 문자열: 정제 후 길이 제한, 의심 패턴이면 빈 값."""
     t = _clean(text)[:limit]
+    t = re.sub(r"[^0-9A-Za-z가-힣ㄱ-ㅎㅏ-ㅣ\s·&()\-.,/+'#>]", "", t).strip()   # 이름·주소에 쓰이는 문자만
     return "" if _suspicious(t) else t
 
 
@@ -203,13 +204,49 @@ def _cost_hint(category_full: str, flags: dict) -> str:
     return "비용 확인 필요"
 
 
-async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime) -> dict:
+# 후기에서 찾는 근거 키워드: 서버가 정한 목록만 쓴다. 결과에는 이 '이름표'만 나가고 후기 원문은 나가지 않는다.
+EVIDENCE_VOCAB = {
+    "조용함": ("조용", "한적", "차분", "고요"),
+    "창가·전망": ("창가", "통창", "전망", "뷰가", "뷰 맛집", "오션뷰", "시티뷰"),
+    "넓은 공간": ("넓", "테이블 간격", "자리가 많", "좌석이 많"),
+    "편한 좌석": ("소파", "의자가 편", "좌석이 편", "푹신"),
+    "작업하기 좋음": ("콘센트", "노트북", "카공", "작업하기", "공부하기"),
+    "책 읽기 좋음": ("책 읽", "독서", "책 보기", "책보기", "북카페"),
+    "아늑함": ("아늑", "포근", "따뜻한 분위기"),
+    "인테리어": ("인테리어", "감성", "예쁜 공간", "분위기 좋"),
+    "자연·녹음": ("녹음", "숲", "나무", "정원", "산책", "잔디"),
+    "오래 머물기 편함": ("오래 있", "눈치", "편하게 머물", "오래 머물"),
+    "붐빔·소음": ("붐비", "시끄", "웨이팅", "사람이 많", "북적"),
+    "커피": ("커피", "아메리카노", "라떼", "핸드드립"),
+    "차": ("말차", "녹차", "홍차", "전통차", "밀크티", "보이차"),
+    "디저트·빵": ("디저트", "케이크", "빵", "베이커리", "쿠키", "스콘"),
+    "식사": ("브런치", "파스타", "식사", "맛집", "밥"),
+    "전시·작품": ("전시", "작품", "갤러리", "미술"),
+    "무료 이용": ("무료",),
+}
+
+
+def _evidence(text: str) -> list[str]:
+    return [label for label, words in EVIDENCE_VOCAB.items() if any(w in text for w in words)]
+
+
+def _safe_url(url: str) -> str:
+    """후기 링크: http(s)와 URL 안전 문자만, 의심 패턴이 없을 때만 통과."""
+    url = (url or "").strip()
+    if not re.match(r"^https?://[A-Za-z0-9.\-]{1,80}(/[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%\-]{0,200})?$", url):
+        return ""
+    return "" if _suspicious(url) else url
+
+
+async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
+                    request_words: list[list[str]]) -> dict:
     name = place["place_name"]
     dong = _dong_of(place.get("address_name", ""))
     query = f"{name} {dong}".strip()
     data = await _get(client, KAKAO_BLOG_URL, {"query": query, "size": 15, "sort": "accuracy"})
     if data is None:
-        return {"search_ok": False, "query": query, "reviews": [], "valid_review_count": 0,
+        return {"search_ok": False, "reviews": [], "valid_review_count": 0, "named_review_count": 0,
+                "evidence_counts": {}, "request_match_counts": [0] * len(request_words),
                 "excluded": {}, "_cost": {"free": False, "paid": False}}
 
     kept, excluded = [], {"older_than_2y": 0, "ad": 0, "suspicious_text": 0}
@@ -225,21 +262,28 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime) ->
         if _suspicious(title) or _suspicious(body):
             excluded["suspicious_text"] += 1
             continue
-        url = d.get("url", "")
-        if not re.match(r"^https?://[^\s<>\"']{1,300}$", url):
-            url = ""
-        # 영문 상호(예: CAFE ONION ↔ 후기 속 '어니언')는 이름이 안 겹칠 수 있어 버리지 않고 표시만 한다
+        text = title + " " + body
         kept.append({
+            "_text": text,
             "date": dt.astimezone(KST).strftime("%Y-%m-%d"),
-            "url": url,
-            "mentions_place": _mentions_place(name, title + " " + body),
-            "external_text": {"title": title[:80], "snippet": body[:160]},
+            "url": _safe_url(d.get("url", "")),
+            "mentions_place": _mentions_place(name, text),
+            "evidence": _evidence(text),
         })
-    kept.sort(key=lambda k: not k["mentions_place"])  # 장소명이 나온 글을 앞으로
-    cost = _cost_flags([k["external_text"]["title"] + " " + k["external_text"]["snippet"] for k in kept])
-    return {"search_ok": True, "query": query, "reviews": kept[:4],
+    kept.sort(key=lambda k: (not k["mentions_place"], -len(k["evidence"])))  # 장소명이 나오고 근거가 많은 글을 앞으로
+    evidence_counts: dict[str, int] = {}
+    for k in kept:
+        for label in k["evidence"]:
+            evidence_counts[label] = evidence_counts.get(label, 0) + 1
+    # 사용자가 말한 분위기·목적 단어가 몇 건의 후기에 나오는지: 단어 자체는 돌려주지 않고 입력 순서대로 건수만
+    request_match_counts = [sum(any(w and w in k["_text"] for w in group) for k in kept) for group in request_words]
+    cost = _cost_flags([k["_text"] for k in kept])
+    reviews = [{key: k[key] for key in ("date", "url", "mentions_place", "evidence")} for k in kept[:4]]
+    return {"search_ok": True, "reviews": reviews,
             "valid_review_count": len(kept),
             "named_review_count": sum(k["mentions_place"] for k in kept),
+            "evidence_counts": dict(sorted(evidence_counts.items(), key=lambda x: -x[1])),
+            "request_match_counts": request_match_counts,
             "excluded": excluded, "_cost": cost}
 
 
@@ -324,7 +368,9 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
                     "message": f"반경 {radius_used}m 안에서 조건에 맞는 장소를 찾지 못했습니다."}
 
         # 핵심: 후보별 블로그 검색을 '동시에' 실행
-        blogs = await asyncio.gather(*(_blog_for(client, d, cutoff) for d in docs))
+        # 요청 단어(분위기·목적)를 검색용 조각으로: '조용한' → '조용' 처럼 끝 글자를 뗀 형태도 함께 본다
+        request_words = [[w, w[:-1] if len(w) >= 3 else w] for w in [str(x).strip() for x in (moods + purposes)] if w]
+        blogs = await asyncio.gather(*(_blog_for(client, d, cutoff, request_words) for d in docs))
 
     candidates = []
     for d, b in zip(docs, blogs):
@@ -352,7 +398,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     nearest = min(candidates, key=lambda c: c["distance_m"])
     return {
         "status": "OK",
-        "data_source": "candidates의 이름·주소는 카카오 로컬 검색, reviews[].external_text는 카카오 블로그 검색에서 가져온 외부 원문 일부입니다.",
+        "data_source": "장소 정보는 카카오 로컬 검색 결과입니다. 후기 근거는 카카오 블로그 검색 결과를 서버가 정해진 키워드 목록으로 집계한 값이며, 후기 원문은 포함하지 않습니다.",
+        "request_match_order": "request_match_counts는 입력한 moods 다음 purposes 순서의 단어별 후기 건수입니다.",
         "today": now.strftime("%Y-%m-%d"),
         "review_cutoff": cutoff.strftime("%Y-%m-%d"),
         "anchor": {"name": _safe_label(base.get("place_name", "")), "address": _safe_label(base.get("address_name", ""), 80)},
@@ -382,8 +429,8 @@ async def find_spaces(
     카카오 로컬 키워드 검색과 카카오 블로그 검색만 호출하며, 조회 전용입니다.
     반환값: status, 기준 장소, 검색 조건, 가장 가까운 후보, candidates 목록.
     candidates의 각 항목: 이름, 카테고리, 거리(m), 도보 시간(분), 머물 수 있는 시간(분), 비용 단서,
-    카카오맵 링크, 후기 목록(reviews). 협찬 문구가 있는 글, 2년이 지난 글, 지시문 형태의 문장이 섞인 글은 제외됩니다.
-    reviews[].external_text는 외부 블로그 원문 일부(검증되지 않은 데이터)입니다.
+    카카오맵 링크, 후기 목록(reviews). 협찬 문구가 있는 글과 2년이 지난 글은 근거에서 제외됩니다.
+    후기 원문은 반환하지 않으며, 후기 근거는 서버가 정한 키워드 목록(조용함, 창가·전망 등)의 언급 건수와 후기 링크로만 제공됩니다.
     """
     started = time.perf_counter()
     as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
