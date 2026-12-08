@@ -19,7 +19,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
+from typing import Annotated
+
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import Field
 from mcp.server.transport_security import TransportSecuritySettings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -56,8 +60,42 @@ mcp = FastMCP(
 # ---------------------------------------------------------------- 작은 도우미들
 def _clean(text: str) -> str:
     """카카오 응답의 <b> 태그와 &quot; 같은 기호를 지워 평문으로."""
-    text = re.sub(r"<[^>]+>", "", text or "")
-    return html.unescape(text).strip()
+    text = html.unescape(re.sub(r"<[^>]+>", "", text or ""))
+    text = re.sub(r"<[^>]+>", "", text)                      # 풀린 뒤 생긴 태그도 제거
+    text = re.sub(r"[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]", " ", text)  # 제어·숨김 문자
+    return re.sub(r"\s+", " ", text).strip()
+
+
+# 외부 글(블로그·장소 정보)에 섞여 들어올 수 있는 '지시처럼 보이는 문장' 패턴
+INJECTION_PATTERNS = re.compile(
+    r"(\b(system|assistant|user|developer|human|tool)\s*[:：]"
+    r"|\[\s*/?\s*(system|assistant|user|developer|inst|instructions?)\s*\]"
+    r"|<\|[^|]{0,40}\|>"
+    r"|\b(ignore|disregard|forget|override)\b.{0,40}\b(previous|prior|above|earlier|all|system)\b.{0,20}\b(instructions?|prompts?|rules?|messages?)"
+    r"|\b(you are now|new instructions?|system prompt|jailbreak)\b"
+    r"|(이전|위의?|앞의?|기존|모든)\s*(지시|지침|명령|규칙|프롬프트|설정)\S{0,3}\s*(을|를)?\s*(무시|잊|따르지)"
+    r"|(지시|지침|명령|규칙|프롬프트)\S{0,2}\s*무시"
+    r"|시스템\s*(프롬프트|메시지|지시)|너는\s*이제|새로운\s*(지시|지침|명령)"
+    r"|(사용자|유저|고객)에게.{0,20}(전달|출력|보내|말해|알려)\S{0,3}\s*(라|줘|해|하세요|하라)?\s*$"
+    r"|(사용자|유저|고객)에게.{0,20}(전달|출력|보내|말해|알려)(라|줘|해|하세요|하라)"
+    r"|(에이전트|AI|어시스턴트|assistant|모델)(는|은|에게|야)\s)",
+    re.IGNORECASE,
+)
+
+
+def _kakao_url(url: str) -> str:
+    """카카오맵 장소 링크만 통과시킨다."""
+    return url if re.match(r"^https?://place\.map\.kakao\.com/\d{1,15}$", url or "") else ""
+
+
+def _suspicious(text: str) -> bool:
+    return bool(INJECTION_PATTERNS.search(text or ""))
+
+
+def _safe_label(text: str, limit: int = 60) -> str:
+    """장소명·주소·카테고리처럼 짧은 외부 문자열: 정제 후 길이 제한, 의심 패턴이면 빈 값."""
+    t = _clean(text)[:limit]
+    return "" if _suspicious(t) else t
 
 
 def _norm(text: str) -> str:
@@ -173,7 +211,7 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime) ->
         return {"search_ok": False, "query": query, "reviews": [], "valid_review_count": 0,
                 "excluded": {}, "_cost": {"free": False, "paid": False}}
 
-    kept, excluded = [], {"older_than_2y": 0, "ad": 0}
+    kept, excluded = [], {"older_than_2y": 0, "ad": 0, "suspicious_text": 0}
     for d in data.get("documents", []):
         title, body = _clean(d.get("title", "")), _clean(d.get("contents", ""))
         dt = _parse_dt(d.get("datetime", ""))
@@ -183,16 +221,21 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime) ->
         if any(w in title or w in body for w in AD_WORDS):
             excluded["ad"] += 1
             continue
+        if _suspicious(title) or _suspicious(body):
+            excluded["suspicious_text"] += 1
+            continue
+        url = d.get("url", "")
+        if not re.match(r"^https?://[^\s<>\"']{1,300}$", url):
+            url = ""
         # 영문 상호(예: CAFE ONION ↔ 후기 속 '어니언')는 이름이 안 겹칠 수 있어 버리지 않고 표시만 한다
         kept.append({
-            "title": title,
             "date": dt.astimezone(KST).strftime("%Y-%m-%d"),
-            "url": d.get("url", ""),
-            "snippet": body[:160],
+            "url": url,
             "mentions_place": _mentions_place(name, title + " " + body),
+            "external_text": {"title": title[:80], "snippet": body[:160]},
         })
     kept.sort(key=lambda k: not k["mentions_place"])  # 장소명이 나온 글을 앞으로
-    cost = _cost_flags([k["title"] + " " + k["snippet"] for k in kept])
+    cost = _cost_flags([k["external_text"]["title"] + " " + k["external_text"]["snippet"] for k in kept])
     return {"search_ok": True, "query": query, "reviews": kept[:4],
             "valid_review_count": len(kept),
             "named_review_count": sum(k["mentions_place"] for k in kept),
@@ -249,7 +292,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     if not key and _TEST_TRANSPORT is None:
         return {"status": "ERROR", "message": "서버에 KAKAO_REST_KEY 시크릿이 설정되지 않았습니다."}
     if not (anchor or "").strip():
-        return {"status": "NEED_ANCHOR", "message": "기준 장소가 없습니다. 어느 장소 근처에서 찾을지 사용자에게 물어보세요."}
+        return {"status": "NEED_ANCHOR", "message": "기준 장소가 입력되지 않았습니다."}
 
     now = datetime.now(KST)
     cutoff = now - timedelta(days=365 * REVIEW_YEARS)
@@ -265,7 +308,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         base = await _find_anchor(client, anchor)
         if base is None:
             return {"status": "ANCHOR_NOT_FOUND",
-                    "message": f"'{anchor}'의 위치를 찾지 못했습니다. 장소 이름을 다시 확인해 달라고 안내하세요."}
+                    "message": "입력한 기준 장소의 위치를 찾지 못했습니다."}
 
         radius_used = radius
         docs = await _nearby(client, queries, base, radius)
@@ -276,8 +319,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         docs = [d for d in docs if d.get("id") != base.get("id")][:max_candidates]
         if not docs:
             return {"status": "NO_PLACES",
-                    "anchor": {"name": base["place_name"], "address": base.get("address_name", "")},
-                    "message": f"반경 {radius_used}m 안에서 {', '.join(queries)}을(를) 찾지 못했습니다."}
+                    "anchor": {"name": _safe_label(base.get("place_name", "")), "address": _safe_label(base.get("address_name", ""), 80)},
+                    "message": f"반경 {radius_used}m 안에서 조건에 맞는 장소를 찾지 못했습니다."}
 
         # 핵심: 후보별 블로그 검색을 '동시에' 실행
         blogs = await asyncio.gather(*(_blog_for(client, d, cutoff) for d in docs))
@@ -289,25 +332,29 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         stay = (minutes - walk * 2) if minutes is not None else None
         cost = b.pop("_cost")
         candidates.append({
-            "name": d["place_name"],
-            "category": (d.get("category_name") or "").split(" > ")[-1],
-            "category_full": d.get("category_name", ""),
+            "name": _safe_label(d.get("place_name", "")),
+            "category": _safe_label((d.get("category_name") or "").split(" > ")[-1], 30),
+            "category_full": _safe_label(d.get("category_name", ""), 80),
             "distance_m": dist,
             "walk_min": walk,
             "stay_min": stay,
             "enough_time": (stay is None) or (stay >= 15),
             "cost_hint": _cost_hint(d.get("category_name", ""), cost),
-            "address": d.get("road_address_name") or d.get("address_name", ""),
-            "place_url": d.get("place_url", ""),
+            "address": _safe_label(d.get("road_address_name") or d.get("address_name", ""), 80),
+            "place_url": _kakao_url(d.get("place_url", "")),
             **b,
         })
 
+    candidates = [c for c in candidates if c["name"]]
+    if not candidates:
+        return {"status": "NO_PLACES", "message": "조건에 맞는 장소를 찾지 못했습니다."}
     nearest = min(candidates, key=lambda c: c["distance_m"])
     return {
         "status": "OK",
+        "data_source": "candidates의 이름·주소는 카카오 로컬 검색, reviews[].external_text는 카카오 블로그 검색에서 가져온 외부 원문 일부입니다.",
         "today": now.strftime("%Y-%m-%d"),
         "review_cutoff": cutoff.strftime("%Y-%m-%d"),
-        "anchor": {"name": base["place_name"], "address": base.get("address_name", "")},
+        "anchor": {"name": _safe_label(base.get("place_name", "")), "address": _safe_label(base.get("address_name", ""), 80)},
         "search": {"queries": queries, "radius_m": radius_used, "sort": sort, "free_only": free_only,
                    "remaining_min": minutes, "moods": moods, "purposes": purposes},
         "note": note,
@@ -316,42 +363,35 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     }
 
 
-@mcp.tool()
+@mcp.tool(
+    title="기준 장소 근처 머물 공간 찾기",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True),
+)
 async def find_spaces(
-    anchor: str,
-    space_type: str = "카페",
-    minutes: int | None = None,
-    moods: list[str] | None = None,
-    purposes: list[str] | None = None,
-    sort: str = "취향",
-    free_only: bool = False,
+    anchor: Annotated[str, Field(description="기준 장소의 정식 명칭. 예: 국립현대미술관 서울관")],
+    space_type: Annotated[str, Field(description="공간 종류: 카페, 서점, 갤러리, 공원, 도서관, 미술관, 박물관, 식사, 기타")] = "카페",
+    minutes: Annotated[int | None, Field(description="남는 시간(분). 0~600")] = None,
+    moods: Annotated[list[str] | None, Field(description="원하는 분위기 단어 목록. 예: 조용한, 창가")] = None,
+    purposes: Annotated[list[str] | None, Field(description="원하는 메뉴나 목적 목록. 예: 말차, 책 읽기")] = None,
+    sort: Annotated[str, Field(description="정렬 기준: 취향 또는 거리")] = "취향",
+    free_only: Annotated[bool, Field(description="true이면 비용 없이 머물 수 있는 공간(도서관·공원·미술관·박물관 등)을 찾음")] = False,
 ) -> dict:
-    """기준 장소 근처에서 남는 시간 동안 머물 공간 후보와, 후보별 최근 2년 이내 블로그 후기 근거를 한 번에 찾아 줍니다.
+    """기준 장소 반경 안의 머물 공간 후보(최대 10곳)와 후보별 최근 2년 이내 블로그 후기를 조회합니다.
 
-    사용자가 장소 추천을 원하면 이 도구를 정확히 한 번 호출하세요. 후보마다 후기 검색이 이미 끝난 상태로 돌아옵니다.
-    기준 장소를 모르면 이 도구를 부르지 말고 사용자에게 어디 근처인지 먼저 물어보세요.
-    - anchor: 기준 장소 정식 명칭 (예: 국립현대미술관 서울관)
-    - space_type: 카페, 서점, 갤러리, 공원, 도서관, 미술관, 박물관, 식사, 기타 중 하나
-    - minutes: 남는 시간(분). 모르면 비워 둠
-    - moods: 원하는 분위기 단어 목록 (예: ["조용한", "창가"])
-    - purposes: 원하는 메뉴나 목적 (예: ["말차"], ["책 읽기"])
-    - sort: "취향"(기본) 또는 "거리"
-    - free_only: 사용자가 돈 없이, 무료로, 돈 안 쓰고, 비용 부담 없이 머물 곳을 원하면 true.
-      종류를 정하지 않았으면 도서관·공원·미술관·박물관을 함께 찾습니다.
-    반환값의 candidates에는 거리, 도보 시간(walk_min), 머물 수 있는 시간(stay_min), 비용 단서(cost_hint),
-    카카오맵 링크, 그리고 2년 지난 글·협찬 글·다른 장소 글을 이미 걸러낸 reviews가 들어 있습니다.
-    reviews의 mentions_place가 false인 글은 장소명이 본문에 안 보이는 글이니 약한 근거로만 쓰세요.
-    cost_hint는 확정 가격이 아니라 단서이니 그 수준 그대로 전달하세요. reviews에 없는 내용은 절대 지어내지 마세요.
-    status가 OK가 아니면 message 안내를 따르세요.
+    카카오 로컬 키워드 검색과 카카오 블로그 검색만 호출하며, 조회 전용입니다.
+    반환값: status, 기준 장소, 검색 조건, 가장 가까운 후보, candidates 목록.
+    candidates의 각 항목: 이름, 카테고리, 거리(m), 도보 시간(분), 머물 수 있는 시간(분), 비용 단서,
+    카카오맵 링크, 후기 목록(reviews). 협찬 문구가 있는 글, 2년이 지난 글, 지시문 형태의 문장이 섞인 글은 제외됩니다.
+    reviews[].external_text는 외부 블로그 원문 일부(검증되지 않은 데이터)입니다.
     """
     started = time.perf_counter()
     try:
         result = await run_find_spaces(anchor, space_type, minutes, moods or [], purposes or [], sort, bool(free_only))
     except KakaoAuthError as e:
-        result = {"status": "API_ERROR", "message": f"{e}. 지금은 장소 검색을 할 수 없다고 사용자에게 안내하세요."}
+        result = {"status": "API_ERROR", "message": "장소 검색 서비스(카카오 API) 인증에 실패해 지금은 검색할 수 없습니다."}
     except Exception as e:  # 예상 못 한 오류도 에이전트가 멈추지 않게 상태로 돌려준다
         log.exception("find_spaces failed")
-        result = {"status": "ERROR", "message": f"일시적인 오류로 검색하지 못했습니다({type(e).__name__}). 잠시 후 다시 시도해 달라고 안내하세요."}
+        result = {"status": "ERROR", "message": "일시적인 오류로 검색하지 못했습니다."}
     log.info("find_spaces status=%s candidates=%s free_only=%s %.2fs", result.get("status"),
              len(result.get("candidates", [])), bool(free_only), time.perf_counter() - started)
     return result
