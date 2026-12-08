@@ -42,6 +42,17 @@ MAX_RADIUS = 2000
 UNSTAFFED_WORDS = ("스마트도서관", "무인", "대출기", "반납", "도서자판기", "예약도서")
 OUTDOOR_WORDS = ("공원", "마당", "광장", "숲", "산책로", "정원", "놀이터")
 CLOSED_MONDAY_TYPES = ("미술관", "박물관", "갤러리", "전시")
+PUBLIC_TYPES = ("도서관", "공원", "미술관", "박물관", "기념관", "전시", "광장")
+# 검색어별로 '진짜 그 종류'인지 카카오 카테고리로 확인한다 (키워드 검색에 주차장·다른 가게가 섞여 나오기 때문)
+CATEGORY_OK = {
+    "카페": ("카페",), "찻집": ("카페", "찻집", "전통차"), "서점": ("서점", "책방"),
+    "갤러리": ("갤러리", "미술관", "전시"), "미술관": ("미술관", "갤러리", "전시"),
+    "박물관": ("박물관", "기념관", "전시"), "도서관": ("도서관",),
+    "공원": ("공원", "광장", "산책로", "정원", "숲"), "맛집": ("음식점",),
+}
+# 사람이 머무는 곳이 아닌 시설
+NON_STAY_WORDS = ("주차장", "주차", "매표소", "사무실", "사무국", "재단", "협회", "화장실", "출입구",
+                  "정문", "후문", "정류장", "관리사무소", "물품보관", "ATM")
 REVIEW_YEARS = 2             # 최근 2년 이내 글만 근거로 인정
 AD_WORDS = ("협찬", "체험단", "제공받아", "제공 받아", "원고료", "소정의", "지원받아", "지원 받아")
 TEA_WORDS = ("차", "티", "녹차", "홍차", "말차", "전통차")
@@ -318,6 +329,16 @@ def _unstaffed(doc: dict) -> bool:
     return any(_norm(w) in name for w in UNSTAFFED_WORDS)
 
 
+def _stayable(doc: dict) -> bool:
+    """찾은 검색어의 종류와 카테고리가 맞고, 주차장·사무실 같은 비체류 시설이 아닌지."""
+    category = doc.get("category_name") or ""
+    name = doc.get("place_name") or ""
+    if any(w in category or w in name for w in NON_STAY_WORDS):
+        return False
+    allowed = CATEGORY_OK.get(doc.get("_q", ""))
+    return True if allowed is None else any(w in category for w in allowed)
+
+
 def _setting(doc: dict) -> str:
     """실내/실외 구분: 공원·광장류는 실외, 나머지는 실내로 본다."""
     text = (doc.get("category_name") or "") + " " + (doc.get("place_name") or "")
@@ -333,7 +354,7 @@ def _time_cautions(now: datetime, categories: list[str]) -> list[str]:
     notes = []
     if now.weekday() == 0 and any(any(t in c for t in CLOSED_MONDAY_TYPES) for c in categories):
         notes.append("월요일은 쉬는 미술관·박물관이 많아요")
-    if now.hour >= 18 or now.hour < 9:
+    if (now.hour >= 18 or now.hour < 9) and any(any(t in c for t in PUBLIC_TYPES) for c in categories):
         notes.append("지금 시간에는 공공시설 운영이 끝났을 수 있어요")
     return notes
 
@@ -347,9 +368,9 @@ async def _nearby(client: httpx.AsyncClient, queries: list[str], base: dict, rad
         "query": q, "x": base["x"], "y": base["y"],
         "radius": radius, "sort": "distance", "size": 15}) for q in queries))
     merged: dict[str, dict] = {}
-    for r in results:
+    for q, r in zip(queries, results):
         for d in (r or {}).get("documents", []):
-            merged.setdefault(d.get("id") or d.get("place_name"), d)
+            merged.setdefault(d.get("id") or d.get("place_name"), {**d, "_q": q})
     return sorted(merged.values(), key=lambda d: int(d.get("distance") or 0))
 
 
@@ -402,7 +423,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         def usable(found: list[dict]) -> tuple[list[dict], int]:
             # 기준 장소 자기 자신과 무인 시설은 후보에서 뺀다
             others = [d for d in found if d.get("id") != base.get("id")]
-            kept = [d for d in others if not _unstaffed(d)]
+            kept = [d for d in others if not _unstaffed(d) and _stayable(d)]
             return kept, len(others) - len(kept)
 
         radius_used = radius

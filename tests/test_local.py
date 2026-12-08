@@ -44,7 +44,11 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
                        "address_name": "서울 종로구 화동 2", "place_url": "http://place.map.kakao.com/11"}],
             "공원": [{"id": "12", "place_name": "송현녹지광장", "distance": "300", "category_name": "여행 > 공원",
                      "address_name": "서울 종로구 송현동 48-9", "place_url": "http://place.map.kakao.com/12"}],
-            "미술관": [{"id": "0", "place_name": "국립현대미술관 서울", "distance": "0", "category_name": "문화,예술 > 미술관",
+            "미술관": [{"id": "20", "place_name": "국립현대미술관 서울 주차장", "distance": "50", "category_name": "교통,수송 > 주차장",
+                       "address_name": "서울 종로구 소격동 165", "place_url": "http://place.map.kakao.com/20"},
+                      {"id": "21", "place_name": "국립현대미술관 문화재단", "distance": "60", "category_name": "사회,공공기관 > 단체,협회",
+                       "address_name": "서울 종로구 소격동 165", "place_url": "http://place.map.kakao.com/21"},
+                      {"id": "0", "place_name": "국립현대미술관 서울", "distance": "0", "category_name": "문화,예술 > 미술관",
                        "address_name": "서울 종로구 소격동 165", "place_url": "http://place.map.kakao.com/0"},
                       {"id": "13", "place_name": "학고재", "distance": "200", "category_name": "문화,예술 > 미술관",
                        "address_name": "서울 종로구 소격동 70", "place_url": "http://place.map.kakao.com/13"}],
@@ -56,6 +60,8 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
         radius = int(request.url.params.get("radius", "0"))
         shops = [{"id": f"5{i}", "place_name": f"동네서점{i}", "distance": str(300 + i * 400), "category_name": "문화,예술 > 서점",
                   "address_name": "서울 종로구 계동 1", "place_url": f"http://place.map.kakao.com/5{i}"} for i in range(3)]
+        shops.append({"id": "59", "place_name": "주스가게", "distance": "100", "category_name": "음식점 > 간식 > 주스전문점",
+                      "address_name": "서울 종로구 계동 2", "place_url": "http://place.map.kakao.com/59"})
         return httpx.Response(200, json={"documents": [d for d in shops if int(d["distance"]) <= radius]})
     if request.url.path.endswith("keyword.json"):
         return httpx.Response(200, json={"documents": [
@@ -166,7 +172,8 @@ async def main():
                 "무료: 중복(학고재) 제거 + 기준장소 제외 + 거리순": names == ["학고재", "송현녹지광장", "정독도서관"],
                 "무료: 공원·도서관 = 공공 공간": hints["송현녹지광장"] == hints["정독도서관"] == "대체로 무료(공공 공간)",
                 "무료: 미술관은 후기 근거로만 무료 표시": hints["학고재"] == "후기에 무료 언급",
-                "무료: 무인 스마트도서관은 서버에서 제외": "종로구 스마트도서관" not in names and fd["search"]["excluded_unstaffed"] == 1,
+                "무료: 무인 스마트도서관은 서버에서 제외": "종로구 스마트도서관" not in names and fd["search"]["excluded_unstaffed"] == 3,
+                "무료: 주차장·재단 사무실 같은 비체류 시설 제외": not any(w in json.dumps(fd, ensure_ascii=False) for w in ("주차장", "문화재단")),
                 "무료: 광장=실외, 도서관=실내": {c["name"]: c["setting"] for c in fd["candidates"]} == {"학고재": "실내", "송현녹지광장": "실외", "정독도서관": "실내"},
             }
             for k, v in free_checks.items():
@@ -181,6 +188,8 @@ async def main():
             tue_noon = _dt(2026, 12, 8, 12, 0, tzinfo=server.KST)
             extra = {
                 "후보가 3곳 미만이면 반경을 넓힘(700→1400m, 3곳 확보)": fw["search"]["radius_m"] == 1400 and len(fw["candidates"]) == 3,
+                "서점 검색에 섞인 주스 가게 제외(카테고리 확인)": "주스가게" not in [c["name"] for c in fw["candidates"]],
+                "서점만 있으면 저녁 공공시설 주의 없음": server._time_cautions(mon_night.replace(day=8), ["서점"]) == [],
                 "월요일 저녁 + 미술관 → 주의 2개": len(server._time_cautions(mon_night, ["미술관"])) == 2,
                 "화요일 낮 → 주의 없음": server._time_cautions(tue_noon, ["미술관"]) == [],
                 "12월 = 겨울": server._season(tue_noon) == "겨울",
