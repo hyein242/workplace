@@ -211,7 +211,14 @@ EVIDENCE_VOCAB = {
     "창가·전망": ("창가", "통창", "전망", "뷰가", "뷰 맛집", "오션뷰", "시티뷰"),
     "넓은 공간": ("넓", "테이블 간격", "자리가 많", "좌석이 많"),
     "편한 좌석": ("소파", "의자가 편", "좌석이 편", "푹신"),
-    "작업하기 좋음": ("콘센트", "노트북", "카공", "작업하기", "공부하기"),
+    "작업하기 좋음": ("노트북", "카공", "작업하기", "공부하기"),
+    "콘센트·와이파이": ("콘센트", "와이파이", "wifi", "WiFi", "WIFI"),
+    "화장실": ("화장실",),
+    "혼자 가기 좋음": ("혼자", "1인석", "혼카", "바 좌석", "혼밥"),
+    "반려동물 동반": ("반려견", "강아지 동반", "애견", "반려동물", "펫프렌들리"),
+    "아이와 함께": ("아이와", "유모차", "키즈존", "아기랑", "가족 단위", "아이들과"),
+    "노키즈": ("노키즈",),
+    "주차": ("주차",),
     "책 읽기 좋음": ("책 읽", "독서", "책 보기", "책보기", "북카페"),
     "아늑함": ("아늑", "포근", "따뜻한 분위기"),
     "인테리어": ("인테리어", "감성", "예쁜 공간", "분위기 좋"),
@@ -244,7 +251,7 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
     name = place["place_name"]
     dong = _dong_of(place.get("address_name", ""))
     query = f"{name} {dong}".strip()
-    data = await _get(client, KAKAO_BLOG_URL, {"query": query, "size": 15, "sort": "accuracy"})
+    data = await _get(client, KAKAO_BLOG_URL, {"query": query, "size": 30, "sort": "accuracy"})
     if data is None:
         return {"search_ok": False, "reviews": [], "valid_review_count": 0, "named_review_count": 0,
                 "evidence_counts": {}, "request_match_counts": [0] * len(request_words),
