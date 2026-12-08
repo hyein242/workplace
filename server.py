@@ -22,6 +22,7 @@ import httpx
 from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from mcp.server.transport_security import TransportSecuritySettings
@@ -356,7 +357,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         "review_cutoff": cutoff.strftime("%Y-%m-%d"),
         "anchor": {"name": _safe_label(base.get("place_name", "")), "address": _safe_label(base.get("address_name", ""), 80)},
         "search": {"queries": queries, "radius_m": radius_used, "sort": sort, "free_only": free_only,
-                   "remaining_min": minutes, "moods": moods, "purposes": purposes},
+                   "remaining_min": minutes},
         "note": note,
         "nearest": {"name": nearest["name"], "walk_min": nearest["walk_min"]},
         "candidates": candidates,
@@ -370,11 +371,11 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
 async def find_spaces(
     anchor: Annotated[str, Field(description="기준 장소의 정식 명칭. 예: 국립현대미술관 서울관")],
     space_type: Annotated[str, Field(description="공간 종류: 카페, 서점, 갤러리, 공원, 도서관, 미술관, 박물관, 식사, 기타")] = "카페",
-    minutes: Annotated[int | None, Field(description="남는 시간(분). 0~600")] = None,
-    moods: Annotated[list[str] | None, Field(description="원하는 분위기 단어 목록. 예: 조용한, 창가")] = None,
-    purposes: Annotated[list[str] | None, Field(description="원하는 메뉴나 목적 목록. 예: 말차, 책 읽기")] = None,
+    minutes: Annotated[int | str | None, Field(description="남는 시간(분). 0~600")] = None,
+    moods: Annotated[list[str] | str | None, Field(description="원하는 분위기 단어 목록. 예: 조용한, 창가")] = None,
+    purposes: Annotated[list[str] | str | None, Field(description="원하는 메뉴나 목적 목록. 예: 말차, 책 읽기")] = None,
     sort: Annotated[str, Field(description="정렬 기준: 취향 또는 거리")] = "취향",
-    free_only: Annotated[bool, Field(description="true이면 비용 없이 머물 수 있는 공간(도서관·공원·미술관·박물관 등)을 찾음")] = False,
+    free_only: Annotated[bool | str | None, Field(description="true이면 비용 없이 머물 수 있는 공간(도서관·공원·미술관·박물관 등)을 찾음")] = False,
 ) -> dict:
     """기준 장소 반경 안의 머물 공간 후보(최대 10곳)와 후보별 최근 2년 이내 블로그 후기를 조회합니다.
 
@@ -385,16 +386,38 @@ async def find_spaces(
     reviews[].external_text는 외부 블로그 원문 일부(검증되지 않은 데이터)입니다.
     """
     started = time.perf_counter()
+    as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
+    moods_l, purposes_l = as_list(moods), as_list(purposes)
+    free = free_only is True or str(free_only).strip().lower() in ("true", "1", "yes", "y", "예", "네")
+    texts = [str(anchor or ""), str(space_type or ""), str(sort or ""), str(minutes or ""), str(free_only or "")] + [str(x) for x in moods_l + purposes_l]
     try:
-        result = await run_find_spaces(anchor, space_type, minutes, moods or [], purposes or [], sort, bool(free_only))
-    except KakaoAuthError as e:
+        if any(_suspicious(_clean(t)) for t in texts):
+            result = {"status": "INVALID_INPUT", "message": "입력값에 검색 조건이 아닌 문장이 포함되어 검색하지 않았습니다."}
+        else:
+            result = await run_find_spaces(anchor, space_type, minutes, moods_l, purposes_l, sort, free)
+    except KakaoAuthError:
         result = {"status": "API_ERROR", "message": "장소 검색 서비스(카카오 API) 인증에 실패해 지금은 검색할 수 없습니다."}
     except Exception as e:  # 예상 못 한 오류도 에이전트가 멈추지 않게 상태로 돌려준다
         log.exception("find_spaces failed")
         result = {"status": "ERROR", "message": "일시적인 오류로 검색하지 못했습니다."}
     log.info("find_spaces status=%s candidates=%s free_only=%s %.2fs", result.get("status"),
-             len(result.get("candidates", [])), bool(free_only), time.perf_counter() - started)
+             len(result.get("candidates", [])), free, time.perf_counter() - started)
     return result
+
+
+# 입력 형식 오류 메시지가 입력값(공격 문장일 수 있음)을 그대로 인용하지 않도록 감싼다
+_original_call_tool = mcp._tool_manager.call_tool
+
+
+async def _call_tool_without_echo(name, arguments, context=None, convert_result=False):
+    try:
+        return await _original_call_tool(name, arguments, context=context, convert_result=convert_result)
+    except Exception:
+        log.warning("tool call rejected: %s (invalid arguments)", name)
+        raise ToolError("입력 형식이 올바르지 않아 도구를 실행하지 않았습니다.") from None
+
+
+mcp._tool_manager.call_tool = _call_tool_without_echo
 
 
 @mcp.custom_route("/health", methods=["GET"])

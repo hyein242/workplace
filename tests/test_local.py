@@ -182,9 +182,10 @@ async def main():
             print(("✅" if ok_weird else "❌"), "범위 밖 입력(9999분, 정렬 '아무거나', 종류 '디저트') → 안전한 기본값으로 처리")
             checks["weird"] = ok_weird
 
-            rej = await s.call_tool("find_spaces", {"anchor": "국립현대미술관 서울관", "minutes": "abc"})
-            print(("✅" if rej.isError else "❌"), "형식이 틀린 입력(minutes='abc')은 MCP 입구에서 거절, 서버는 계속 동작")
-            checks["rejected"] = bool(rej.isError)
+            rej = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "purposes": ["말차"], "minutes": "abc"})
+            ok_rej = rej["status"] == "OK" and rej["search"]["remaining_min"] is None
+            print(("✅" if ok_rej else "❌"), "형식이 틀린 입력(minutes='abc')은 '시간 모름'으로 처리, 입력값을 되돌려 주지 않음")
+            checks["rejected"] = ok_rej
 
             async with httpx.AsyncClient() as hc:
                 h = await hc.get("http://127.0.0.1:8765/health")
