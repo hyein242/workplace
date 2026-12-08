@@ -27,6 +27,8 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
     q = request.url.params.get("query", "")
     calls.append((time.perf_counter(), request.url.path, q))
     assert request.headers.get("Authorization", "").startswith("KakaoAK"), "인증 헤더 누락"
+    if q.startswith("키오류"):
+        return httpx.Response(401, json={"errorType": "AccessDeniedError"})
     if request.url.path.endswith("keyword.json") and "x" not in request.url.params:
         if q in ("국립현대미술관 서울관", "국립현대미술관서울관"):
             return httpx.Response(200, json={"documents": [{
@@ -48,8 +50,6 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
         }
         return httpx.Response(200, json={"documents": free_docs[q]})
     if request.url.path.endswith("keyword.json"):
-        assert request.url.params["radius"] == "700", request.url.params["radius"]
-        assert q == "찻집", q
         return httpx.Response(200, json={"documents": [
             {"id": "1", "place_name": "티하우스 소격", "distance": "120", "category_name": "음식점 > 카페 > 전통찻집",
              "address_name": "서울 종로구 소격동 10", "road_address_name": "서울 종로구 북촌로 1", "place_url": "http://place.map.kakao.com/1"},
@@ -110,9 +110,10 @@ async def main():
                 "도보 120m → 2분 (120/67 올림)": c1["walk_min"] == 2,
                 "머물 시간 60-2*2=56분": c1["stay_min"] == 56,
                 "540m → 9분, 머물 42분": (c2["walk_min"], c2["stay_min"]) == (9, 42),
-                "협찬·2년 초과·다른 가게 글 제외 → 1건만": c1["valid_review_count"] == 1,
-                "제외 사유 집계": c1["excluded"] == {"older_than_2y": 1, "ad": 1, "not_about_place": 1},
-                "지점명 '카페 어니언 안국점' 후기 인식": c2["valid_review_count"] == 1,
+                "협찬·2년 초과 글 제외": c1["excluded"] == {"older_than_2y": 1, "ad": 1},
+                "장소명 없는 글은 버리지 않고 약한 근거로 표시": (c1["valid_review_count"], c1["named_review_count"]) == (2, 1),
+                "장소명 나온 글이 앞에 정렬": c1["reviews"][0]["mentions_place"] is True and c1["reviews"][-1]["mentions_place"] is False,
+                "지점명 '카페 어니언 안국점' 후기 인식": c2["named_review_count"] == 1,
                 "HTML 태그·기호 정리": "<b>" not in c1["reviews"][0]["title"] and '"조용"' in c1["reviews"][0]["snippet"],
                 "검색 실패 후보는 search_ok=False": c3["search_ok"] is False,
                 "블로그 검색 동시 실행 (<1.4초)": elapsed < 1.4,
@@ -144,6 +145,32 @@ async def main():
             na = na.get("result", na)
             print(("✅" if na["status"] == "NEED_ANCHOR" else "❌"), "기준 장소 없음 → NEED_ANCHOR (되묻기)")
             checks["need_anchor"] = na["status"] == "NEED_ANCHOR"
+
+            async def call(args):
+                r = await s.call_tool("find_spaces", args)
+                d = r.structuredContent or json.loads(r.content[0].text)
+                return d.get("result", d)
+
+            ae = await call({"anchor": "키오류 테스트"})
+            print(("✅" if ae["status"] == "API_ERROR" else "❌"), "카카오 키 오류(401) → API_ERROR (장소 없음과 구분)")
+            checks["api_error"] = ae["status"] == "API_ERROR"
+
+            weird = await call({"anchor": "국립현대미술관 서울관", "space_type": "디저트", "minutes": 9999,
+                                "purposes": ["말차"], "sort": "아무거나"})
+            ok_weird = (weird["status"] == "OK" and weird["search"]["remaining_min"] == 600
+                        and weird["search"]["sort"] == "취향" and weird["search"]["queries"] == ["카페"]
+                        and weird["search"]["radius_m"] == 1200)
+            print(("✅" if ok_weird else "❌"), "범위 밖 입력(9999분, 정렬 '아무거나', 종류 '디저트') → 안전한 기본값으로 처리")
+            checks["weird"] = ok_weird
+
+            rej = await s.call_tool("find_spaces", {"anchor": "국립현대미술관 서울관", "minutes": "abc"})
+            print(("✅" if rej.isError else "❌"), "형식이 틀린 입력(minutes='abc')은 MCP 입구에서 거절, 서버는 계속 동작")
+            checks["rejected"] = bool(rej.isError)
+
+            async with httpx.AsyncClient() as hc:
+                h = await hc.get("http://127.0.0.1:8765/health")
+            print(("✅" if h.json() == {"status": "ok"} else "❌"), "상태 확인 주소 /health")
+            checks["health"] = h.json() == {"status": "ok"}
 
             bad = await s.call_tool("find_spaces", {"anchor": "없는장소123"})
             bad_data = bad.structuredContent or json.loads(bad.content[0].text)

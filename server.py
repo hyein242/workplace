@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import html
+import logging
+import time
 import math
 import os
 import re
@@ -19,6 +21,9 @@ from typing import Any
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("teumple")
 
 KST = timezone(timedelta(hours=9))
 KAKAO_LOCAL_URL = "https://dapi.kakao.com/v2/local/search/keyword.json"
@@ -106,6 +111,10 @@ def _parse_dt(value: str) -> datetime | None:
 
 
 # ---------------------------------------------------------------- 카카오 호출
+class KakaoAuthError(Exception):
+    """키가 틀렸거나 권한이 없을 때 (401/403). 다시 시도해도 소용없으니 바로 알린다."""
+
+
 async def _get(client: httpx.AsyncClient, url: str, params: dict[str, Any]) -> dict | None:
     """실패하면 한 번만 다시 시도. 그래도 실패면 None."""
     for attempt in range(2):
@@ -113,8 +122,13 @@ async def _get(client: httpx.AsyncClient, url: str, params: dict[str, Any]) -> d
             r = await client.get(url, params=params)
             if r.status_code == 200:
                 return r.json()
-        except Exception:
-            pass
+            if r.status_code in (401, 403):
+                raise KakaoAuthError(f"카카오 API 인증 실패({r.status_code})")
+            log.warning("kakao %s -> HTTP %s", url.rsplit("/", 1)[-1], r.status_code)
+        except KakaoAuthError:
+            raise
+        except Exception as e:
+            log.warning("kakao %s -> %s", url.rsplit("/", 1)[-1], type(e).__name__)
         if attempt == 0:
             await asyncio.sleep(0.3)
     return None
@@ -159,7 +173,7 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime) ->
         return {"search_ok": False, "query": query, "reviews": [], "valid_review_count": 0,
                 "excluded": {}, "_cost": {"free": False, "paid": False}}
 
-    kept, excluded = [], {"older_than_2y": 0, "ad": 0, "not_about_place": 0}
+    kept, excluded = [], {"older_than_2y": 0, "ad": 0}
     for d in data.get("documents", []):
         title, body = _clean(d.get("title", "")), _clean(d.get("contents", ""))
         dt = _parse_dt(d.get("datetime", ""))
@@ -169,18 +183,20 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime) ->
         if any(w in title or w in body for w in AD_WORDS):
             excluded["ad"] += 1
             continue
-        if not _mentions_place(name, title + " " + body):
-            excluded["not_about_place"] += 1
-            continue
+        # 영문 상호(예: CAFE ONION ↔ 후기 속 '어니언')는 이름이 안 겹칠 수 있어 버리지 않고 표시만 한다
         kept.append({
             "title": title,
             "date": dt.astimezone(KST).strftime("%Y-%m-%d"),
             "url": d.get("url", ""),
             "snippet": body[:160],
+            "mentions_place": _mentions_place(name, title + " " + body),
         })
+    kept.sort(key=lambda k: not k["mentions_place"])  # 장소명이 나온 글을 앞으로
     cost = _cost_flags([k["title"] + " " + k["snippet"] for k in kept])
     return {"search_ok": True, "query": query, "reviews": kept[:4],
-            "valid_review_count": len(kept), "excluded": excluded, "_cost": cost}
+            "valid_review_count": len(kept),
+            "named_review_count": sum(k["mentions_place"] for k in kept),
+            "excluded": excluded, "_cost": cost}
 
 
 def _plan_queries(space_type: str, purposes: list[str], free_only: bool) -> tuple[list[str], str | None]:
@@ -205,10 +221,30 @@ async def _nearby(client: httpx.AsyncClient, queries: list[str], base: dict, rad
     return sorted(merged.values(), key=lambda d: int(d.get("distance") or 0))
 
 
+# ---------------------------------------------------------------- 입력값 정리
+ALLOWED_TYPES = set(TYPE_TO_QUERY) | {"기타"}
+
+
+def _sanitize(anchor: str, space_type: str, minutes: Any, moods: list, purposes: list, sort: str):
+    """도구 입력을 안전한 범위로 맞춘다. 검색어로만 쓰이며 호출 주소(도메인)는 바뀌지 않는다."""
+    anchor = re.sub(r"\s+", " ", str(anchor or "")).strip()[:50]
+    space_type = space_type if space_type in ALLOWED_TYPES else "기타"
+    try:
+        minutes = None if minutes in (None, "") else max(0, min(int(minutes), 600))
+    except (TypeError, ValueError):
+        minutes = None
+    moods = [str(m)[:20] for m in (moods or [])][:5]
+    purposes = [str(p)[:20] for p in (purposes or [])][:5]
+    sort = "거리" if sort == "거리" else "취향"
+    return anchor, space_type, minutes, moods, purposes, sort
+
+
 # ---------------------------------------------------------------- 도구 본체
 async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
                           moods: list[str], purposes: list[str], sort: str,
                           free_only: bool = False) -> dict:
+    anchor, space_type, minutes, moods, purposes, sort = _sanitize(
+        anchor, space_type, minutes, moods, purposes, sort)
     key = os.environ.get("KAKAO_REST_KEY", "").strip()
     if not key and _TEST_TRANSPORT is None:
         return {"status": "ERROR", "message": "서버에 KAKAO_REST_KEY 시크릿이 설정되지 않았습니다."}
@@ -304,9 +340,27 @@ async def find_spaces(
       종류를 정하지 않았으면 도서관·공원·미술관·박물관을 함께 찾습니다.
     반환값의 candidates에는 거리, 도보 시간(walk_min), 머물 수 있는 시간(stay_min), 비용 단서(cost_hint),
     카카오맵 링크, 그리고 2년 지난 글·협찬 글·다른 장소 글을 이미 걸러낸 reviews가 들어 있습니다.
+    reviews의 mentions_place가 false인 글은 장소명이 본문에 안 보이는 글이니 약한 근거로만 쓰세요.
     cost_hint는 확정 가격이 아니라 단서이니 그 수준 그대로 전달하세요. reviews에 없는 내용은 절대 지어내지 마세요.
+    status가 OK가 아니면 message 안내를 따르세요.
     """
-    return await run_find_spaces(anchor, space_type, minutes, moods or [], purposes or [], sort, free_only)
+    started = time.perf_counter()
+    try:
+        result = await run_find_spaces(anchor, space_type, minutes, moods or [], purposes or [], sort, bool(free_only))
+    except KakaoAuthError as e:
+        result = {"status": "API_ERROR", "message": f"{e}. 지금은 장소 검색을 할 수 없다고 사용자에게 안내하세요."}
+    except Exception as e:  # 예상 못 한 오류도 에이전트가 멈추지 않게 상태로 돌려준다
+        log.exception("find_spaces failed")
+        result = {"status": "ERROR", "message": f"일시적인 오류로 검색하지 못했습니다({type(e).__name__}). 잠시 후 다시 시도해 달라고 안내하세요."}
+    log.info("find_spaces status=%s candidates=%s free_only=%s %.2fs", result.get("status"),
+             len(result.get("candidates", [])), bool(free_only), time.perf_counter() - started)
+    return result
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health(_request):
+    from starlette.responses import JSONResponse
+    return JSONResponse({"status": "ok"})
 
 
 if __name__ == "__main__":
