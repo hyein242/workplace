@@ -58,7 +58,11 @@ NAME_CHECK_QUERIES = {"스터디카페", "보드게임카페", "PC방", "만화�
 THEME_CAFE_WORDS = ("스터디", "독서실", "만화", "보드", "PC방", "피시방")
 TIME_FEE_WORDS = ("스터디", "독서실", "만화", "보드", "PC방", "피시방")
 # 검색어별로 '그 종류가 아닌 것'을 뺀다: 카카오는 카페를 '음식점 > 카페'로 분류하므로 식사에서는 카페류를 뺀다
-CATEGORY_EXCLUDE = {"맛집": ("카페", "디저트", "제과", "베이커리", "아이스크림")}
+CATEGORY_EXCLUDE = {"맛집": ("카페", "디저트", "제과", "베이커리", "아이스크림"),
+                    # 갤러리·미술관·박물관 요청에서 '갤러리카페' 같은 음식점은 뺀다
+                    "갤러리": ("음식점",), "미술관": ("음식점",), "박물관": ("음식점",)}
+# 학교 도서관은 보통 외부인 이용이 제한된다
+RESTRICTED_LIBRARY_WORDS = ("학교",)
 KID_WORDS = ("아이", "아기", "어린이", "키즈", "유아")
 KID_PLACE_WORDS = ("어린이공원", "어린이놀이터", "놀이터")
 GENERIC_FIRST_TOKENS = {"카페", "갤러리", "서점", "도서관", "공원", "미술관", "박물관", "서울", "국립", "더", "the"}
@@ -359,6 +363,8 @@ def _stayable(doc: dict, wants_kids: bool = False) -> bool:
     q = doc.get("_q", "")
     if any(w in category for w in CATEGORY_EXCLUDE.get(q, ())):
         return False
+    if "도서관" in category and any(w in name for w in RESTRICTED_LIBRARY_WORDS):
+        return False
     if q in ("카페", "찻집"):
         if any(w in category or w in name for w in THEME_CAFE_WORDS):
             return False
@@ -590,7 +596,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
             "setting": _setting(d),
             "walk_min": walk,
             "stay_min": stay,
-            "enough_time": (stay is None) or (stay >= 15),
+            # 머물 시간 기준: 보통 15분, 남는 시간이 짧으면 그 절반(최소 10분)까지 허용
+            "enough_time": (stay is None) or (stay >= min(15, max(10, (minutes or 0) // 2))),
             "cost_hint": _cost_hint(d.get("category_name") or "", cost, d.get("place_name") or ""),
             "place_url": _kakao_url(d.get("place_url", "")),
             "route_url": _walk_route_url(first, d),
