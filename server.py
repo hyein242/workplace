@@ -15,6 +15,7 @@ import time
 import math
 import os
 import re
+from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -50,6 +51,11 @@ CATEGORY_OK = {
     "박물관": ("박물관", "기념관", "전시"), "도서관": ("도서관",),
     "공원": ("공원", "광장", "산책로", "정원", "숲"), "맛집": ("음식점",),
 }
+# 검색어별로 '그 종류가 아닌 것'을 뺀다: 카카오는 카페를 '음식점 > 카페'로 분류하므로 식사에서는 카페류를 뺀다
+CATEGORY_EXCLUDE = {"맛집": ("카페", "디저트", "제과", "베이커리", "아이스크림")}
+KID_WORDS = ("아이", "아기", "어린이", "키즈", "유아")
+KID_PLACE_WORDS = ("어린이공원", "어린이놀이터", "놀이터")
+GENERIC_FIRST_TOKENS = {"카페", "갤러리", "서점", "도서관", "공원", "미술관", "박물관", "서울", "국립", "더", "the"}
 # 사람이 머무는 곳이 아닌 시설
 NON_STAY_WORDS = ("주차장", "주차", "매표소", "사무실", "사무국", "재단", "협회", "화장실", "출입구",
                   "정문", "후문", "정류장", "관리사무소", "물품보관", "ATM")
@@ -335,8 +341,46 @@ def _stayable(doc: dict) -> bool:
     name = doc.get("place_name") or ""
     if any(w in category or w in name for w in NON_STAY_WORDS):
         return False
-    allowed = CATEGORY_OK.get(doc.get("_q", ""))
+    q = doc.get("_q", "")
+    if any(w in category for w in CATEGORY_EXCLUDE.get(q, ())):
+        return False
+    allowed = CATEGORY_OK.get(q)
     return True if allowed is None else any(w in category for w in allowed)
+
+
+def _dedupe_same_place(docs: list[dict]) -> list[dict]:
+    """'샛강생태공원 방문자센터', '샛강생태공원 진입마루'처럼 한 장소의 부속 시설은 가장 가까운 하나만 남긴다."""
+    seen: set[str] = set()
+    out = []
+    for d in docs:  # 이미 거리순
+        tokens = (d.get("place_name") or "").split()
+        key = tokens[0] if tokens and len(tokens[0]) >= 4 and tokens[0].lower() not in GENERIC_FIRST_TOKENS else None
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        out.append(d)
+    return out
+
+
+_PHONE_RE = re.compile(r"^(0\d{1,2}|1\d{3})-\d{3,4}(-\d{4})?$")
+
+
+def _safe_phone(phone: str) -> str:
+    p = (phone or "").strip()
+    return p if _PHONE_RE.match(p) else ""
+
+
+def _walk_route_url(base: dict, doc: dict) -> str:
+    """카카오맵 도보 길찾기 링크: 서버가 좌표 숫자와 정제한 이름으로만 만든다."""
+    try:
+        fy, fx, ty, tx = (float(base["y"]), float(base["x"]), float(doc["y"]), float(doc["x"]))
+    except (KeyError, TypeError, ValueError):
+        return ""
+    def part(name: str, y: float, x: float) -> str:
+        label = re.sub(r"[,/]", " ", _safe_label(name, 40)).strip() or "장소"
+        return f"{quote(label)},{y:.7f},{x:.7f}"
+    return f"https://map.kakao.com/link/by/walk/{part(base.get('place_name', ''), fy, fx)}/{part(doc.get('place_name', ''), ty, tx)}"
 
 
 def _setting(doc: dict) -> str:
@@ -420,10 +464,14 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
             return {"status": "ANCHOR_NOT_FOUND",
                     "message": "입력한 기준 장소의 위치를 찾지 못했습니다."}
 
+        wants_kids = any(k in str(w) for w in (moods + purposes) for k in KID_WORDS)
+
         def usable(found: list[dict]) -> tuple[list[dict], int]:
             # 기준 장소 자기 자신과 무인 시설은 후보에서 뺀다
             others = [d for d in found if d.get("id") != base.get("id")]
-            kept = [d for d in others if not _unstaffed(d) and _stayable(d)]
+            kept = [d for d in others if not _unstaffed(d) and _stayable(d)
+                    and (wants_kids or not any(w in (d.get("place_name") or "") for w in KID_PLACE_WORDS))]
+            kept = _dedupe_same_place(kept)
             return kept, len(others) - len(kept)
 
         radius_used = radius
@@ -458,6 +506,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
             "enough_time": (stay is None) or (stay >= 15),
             "cost_hint": _cost_hint(d.get("category_name", ""), cost),
             "place_url": _kakao_url(d.get("place_url", "")),
+            "route_url": _walk_route_url(base, d),
+            "phone": _safe_phone(d.get("phone", "")),
             **b,
         })
 
