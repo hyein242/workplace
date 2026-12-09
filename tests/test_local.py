@@ -228,6 +228,17 @@ async def main():
             mid = await call({"anchor": "국립현대미술관 서울관", "anchor2": "북촌한옥마을", "space_type": "카페", "minutes": 60})
             far = await call({"anchor": "국립현대미술관 서울관", "anchor2": "부산역", "space_type": "카페", "minutes": 60})
             from datetime import datetime as _dt
+            # 돌아갈 시각·늦은 시간 기능: 현재 시각을 고정해 확인한다
+            server._NOW_OVERRIDE = _dt(2026, 12, 9, 15, 10, tzinfo=server.KST)
+            rb = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "return_by": "4시"})
+            rb_min = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "minutes": 30, "return_by": "16:00"})
+            rb_past = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "return_by": "3시"})
+            rb_bad = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "minutes": 60, "return_by": "오후쯤"})
+            day_free = await call({"anchor": "국립현대미술관 서울관", "space_type": "기타", "minutes": 60, "free_only": True})
+            server._NOW_OVERRIDE = _dt(2026, 12, 9, 23, 17, tzinfo=server.KST)
+            night_free = await call({"anchor": "국립현대미술관 서울관", "space_type": "기타", "minutes": 60, "free_only": True})
+            server._NOW_OVERRIDE = None
+            def _five(t): return t[-2:] in ("00", "05", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55")
             mon_night = _dt(2026, 12, 7, 19, 0, tzinfo=server.KST)   # 월요일 저녁
             tue_noon = _dt(2026, 12, 8, 12, 0, tzinfo=server.KST)
             extra = {
@@ -263,6 +274,17 @@ async def main():
                 "인기 정렬: 장소명 후기 수가 많은 순": [c["named_review_count"] for c in pop["candidates"] if c["eligible"]] == sorted((c["named_review_count"] for c in pop["candidates"] if c["eligible"]), reverse=True),
                 "신뢰도는 서버가 계산(높음·보통·확인 안 됨)": all(c["confidence"] in ("높음", "보통", "확인 안 됨") for c in data["candidates"]),
                 "가운데 지점: 두 장소 이름과 사이 표시": mid.get("anchor", {}).get("between") == ["국립현대미술관 서울", "북촌한옥마을"] and "사이" in mid["anchor"]["name"],
+                "돌아갈 시각: 15:10에 '4시' → 16:00, 남는 시간 50-여유5=45분": rb.get("return_by") == "16:00" and rb["search"]["remaining_min"] == 45 and rb.get("time_based") is True,
+                "돌아갈 시각: 후보마다 출발 시각(5분 단위, 16:00 이전)": all(c.get("depart_at") and _five(c["depart_at"]) and c["depart_at"] < "16:00" for c in rb["candidates"]),
+                "돌아갈 시각: 출발 시각 = 16:00 - 돌아가는 도보 - 여유 5분(내림)": all(c["depart_at"] <= (_dt(2026, 12, 9, 16, 0) - server.timedelta(minutes=c["walk_min"] + 5)).strftime("%H:%M") for c in rb["candidates"]),
+                "돌아갈 시각 + 남는 시간 둘 다 있으면 짧은 쪽(30분)": rb_min["search"]["remaining_min"] == 30,
+                "돌아갈 시각: 방금 지난 시각(15:10에 '3시') → TIME_PASSED": rb_past["status"] == "TIME_PASSED",
+                "돌아갈 시각: 읽을 수 없으면 남는 시간 기준 + 안내": rb_bad["status"] == "OK" and "돌아갈 시각을 읽지 못해" in (rb_bad.get("note") or "") and rb_bad.get("time_based") is False,
+                "돌아갈 시각이 없으면 출발 시각 없음(재현성 유지)": all("depart_at" not in c for c in data["candidates"]) and data.get("time_based") is False,
+                "늦은 시간(23시): 도서관·미술관에 운영 확인 필요 표시": any(c["hours_check"] for c in night_free["candidates"]) and all(not c["hours_check"] for c in night_free["candidates"] if "공원" in c["category"]),
+                "늦은 시간: 운영 확인 필요 공간은 같은 조건에서 뒤로": [c["hours_check"] for c in night_free["candidates"] if c["eligible"]] == sorted(c["hours_check"] for c in night_free["candidates"] if c["eligible"]),
+                "늦은 시간: 빼지 않고 뒤로만(후보 수 같음)": len(night_free["candidates"]) == len(day_free["candidates"]),
+                "낮(15시)에는 운영 확인 표시 없음": not any(c["hours_check"] for c in day_free["candidates"]),
                 "가운데 지점: 너무 멀면 첫 장소 기준 + 안내": "between" not in far.get("anchor", {}) and "3km" in (far.get("note") or ""),
             }
             for k, v in extra.items():

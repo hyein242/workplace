@@ -44,6 +44,12 @@ UNSTAFFED_WORDS = ("스마트도서관", "무인", "대출기", "반납", "도�
 OUTDOOR_WORDS = ("공원", "마당", "광장", "숲", "산책로", "정원", "놀이터")
 CLOSED_MONDAY_TYPES = ("미술관", "박물관", "갤러리", "전시")
 PUBLIC_TYPES = ("도서관", "공원", "미술관", "박물관", "기념관", "전시", "광장")
+# 늦은 시간(21시~9시)에 문을 닫았을 가능성이 큰 실내 공공시설. 영업시간 데이터가 없어 시간대로만 판단하므로
+# 빼지 않고 같은 조건에서 뒤로 미루고 hours_check로 표시한다 (22시까지 여는 도서관도 있기 때문)
+LATE_CLOSED_TYPES = ("도서관", "미술관", "박물관", "기념관", "갤러리", "전시", "서점")
+LATE_START, LATE_END = 21, 9
+RETURN_BUFFER_MIN = 5          # 돌아갈 시각 계산 시 길 헤맴·신호 대기 여유
+_NOW_OVERRIDE: "datetime | None" = None   # 테스트용 현재 시각 고정
 # 검색어별로 '진짜 그 종류'인지 카카오 카테고리로 확인한다 (키워드 검색에 주차장·다른 가게가 섞여 나오기 때문)
 CATEGORY_OK = {
     "카페": ("카페",), "찻집": ("카페", "찻집", "전통차"), "서점": ("서점", "책방"),
@@ -436,6 +442,55 @@ def _time_cautions(now: datetime, categories: list[str]) -> list[str]:
     return notes
 
 
+def _now() -> datetime:
+    return _NOW_OVERRIDE or datetime.now(KST)
+
+
+def _is_late(now: datetime) -> bool:
+    return now.hour >= LATE_START or now.hour < LATE_END
+
+
+def _late_closed(category_full: str, now: datetime) -> bool:
+    """늦은 시간에 실내 공공시설·전시·서점이면 True. 카페·음식점과 공원은 해당 없음."""
+    if not _is_late(now) or any(w in (category_full or "") for w in FOOD_PLACE_WORDS):
+        return False
+    return any(t in (category_full or "") for t in LATE_CLOSED_TYPES)
+
+
+def _parse_return_by(value: Any, now: datetime) -> tuple[datetime | None, str | None]:
+    """'16:00'·'4:00'·'16시' 같은 돌아갈 시각을 현재 이후의 가장 가까운 시각으로 바꾼다.
+    1~11시는 오전·오후 중 지금 이후로 먼저 오는 쪽을 쓴다. 12시간 안에 없으면 이미 지난 시각으로 본다.
+    반환: (목표 시각 또는 None, 문제 코드 None|'invalid'|'passed')"""
+    if value in (None, ""):
+        return None, None
+    m = re.fullmatch(r"\s*(\d{1,2})\s*(?:[:시]\s*(\d{1,2})?\s*분?)?\s*", str(value)[:12])
+    if not m:
+        return None, "invalid"
+    h, mi = int(m.group(1)), int(m.group(2) or 0)
+    if h > 24 or mi > 59:
+        return None, "invalid"
+    h = 0 if h == 24 else h
+    hours = [h, h + 12] if 1 <= h <= 11 else [h]
+    # 방금(2시간 안) 지난 시각을 말했다면 내일이 아니라 '이미 지남'으로 본다. 예: 15:10에 "3시까지"
+    for hh in hours:
+        t = now.replace(hour=hh, minute=mi, second=0, microsecond=0)
+        if now - timedelta(hours=2) <= t <= now:
+            return None, "passed"
+    options = []
+    for hh in hours:
+        for day in (0, 1):
+            t = (now + timedelta(days=day)).replace(hour=hh, minute=mi, second=0, microsecond=0)
+            if now < t <= now + timedelta(hours=12):
+                options.append(t)
+    if not options:
+        return None, "passed"
+    return min(options), None
+
+
+def _floor5(t: datetime) -> str:
+    return t.replace(minute=t.minute - t.minute % 5).strftime("%H:%M")
+
+
 def _season(now: datetime) -> str:
     return {12: "겨울", 1: "겨울", 2: "겨울", 6: "여름", 7: "여름", 8: "여름"}.get(now.month, "봄가을")
 
@@ -534,7 +589,8 @@ def _confidence(c: dict, has_request: bool) -> str:
 
 def _rank_key(c: dict, sort: str, prefer_indoor: bool):
     eligible = 0 if c["eligible"] else 1
-    seasonal = 1 if c.get("seasonal_caution") else 0   # 계절 운영 의심 공간은 뒤로
+    # 계절 운영 의심 공간과 늦은 시간에 닫았을 가능성이 큰 공간은 같은 조건에서 뒤로
+    seasonal = (1 if c.get("seasonal_caution") else 0) + (1 if c.get("hours_check") else 0)
     if sort == "거리":
         return (eligible, seasonal, c["distance_m"])
     if sort == "인기":
@@ -547,7 +603,8 @@ def _rank_key(c: dict, sort: str, prefer_indoor: bool):
 
 async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
                           moods: list[str], purposes: list[str], sort: str,
-                          free_only: bool = False, anchor2: str | None = None) -> dict:
+                          free_only: bool = False, anchor2: str | None = None,
+                          return_by: Any = None) -> dict:
     anchor, space_type, minutes, moods, purposes, sort = _sanitize(
         anchor, space_type, minutes, moods, purposes, sort)
     anchor2 = re.sub(r"\s+", " ", str(anchor2 or "")).strip()[:50]
@@ -557,13 +614,26 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     if not (anchor or "").strip():
         return {"status": "NEED_ANCHOR", "message": "기준 장소가 입력되지 않았습니다."}
 
-    now = datetime.now(KST)
+    now = _now()
+    target, rb_problem = _parse_return_by(return_by, now)
+    if rb_problem == "passed":
+        return {"status": "TIME_PASSED", "now": now.strftime("%H:%M"),
+                "message": "돌아갈 시각이 이미 지났거나 12시간 넘게 남아 계산하지 않았습니다."}
+    if target is not None:
+        # 돌아갈 시각 기준이면 남는 시간 = 목표 시각 - 지금 - 여유(분). 남는 시간을 따로 말했으면 둘 중 짧은 쪽
+        left = int((target - now).total_seconds() // 60) - RETURN_BUFFER_MIN
+        minutes = left if minutes is None else min(minutes, left)
+        if minutes <= 0:
+            return {"status": "TIME_PASSED", "now": now.strftime("%H:%M"),
+                    "message": "돌아갈 시각까지 남은 시간이 거의 없습니다."}
     cutoff = now - timedelta(days=365 * REVIEW_YEARS)
     radius = _radius_for(minutes)
     queries, note = _plan_queries(space_type, purposes or [], free_only)
     # 거리순도 8곳을 본다: 가까운 곳 몇 곳이 조건 탈락하면 5곳만으로는 추천이 2곳으로 줄었다(12/9 합정 실측)
     pool_size = {"인기": 10}.get(sort, 8)
     notes = [note] if note else []
+    if rb_problem == "invalid":
+        notes.append("돌아갈 시각을 읽지 못해 남는 시간 기준으로 찾았습니다.")
 
     async with httpx.AsyncClient(
         headers={"Authorization": f"KakaoAK {key}"},
@@ -649,6 +719,10 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         }
         if walk_from:
             c["walk_from_anchors"] = walk_from
+        if target is not None:
+            back = walk_from[1] if walk_from else walk   # 두 장소 사이면 두 번째 장소로, 아니면 기준 장소로 돌아간다
+            c["depart_at"] = _floor5(target - timedelta(minutes=back + RETURN_BUFFER_MIN))
+        c["hours_check"] = _late_closed(d.get("category_name") or "", now)
         c["eligible"] = c["enough_time"] and (not free_only or c["cost_hint"] in FREE_HINTS)
         c["confidence"] = _confidence(c, bool(request_words))
         c["headline"] = None if request_words else _headline(c.get("evidence_counts"), free_only,
@@ -672,15 +746,19 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         "status": "OK",
         "request_match_order": "moods, purposes 순서",
         "today": now.strftime("%Y-%m-%d"),
+        "now": now.strftime("%H:%M"),
+        "time_based": target is not None,   # 돌아갈 시각 기준이면 묻는 시각에 따라 결과가 달라진다
+        "return_by": target.strftime("%H:%M") if target is not None else None,
         "review_cutoff": cutoff.strftime("%Y-%m-%d"),
         "anchor": anchor_out,
         "season": _season(now),
         "time_cautions": _time_cautions(now, [c["category"] for c in shown]),
         "search": {"queries": queries, "radius_m": radius_used, "sort": sort, "free_only": free_only,
-                   "remaining_min": minutes, "walk_basis": "직선거리×1.3 보정, 분당 67m",
+                   "remaining_min": minutes, "walk_basis": "직선거리×1.3 보정, 분당 67m"
+                   + (f", 돌아갈 시각 여유 {RETURN_BUFFER_MIN}분" if target is not None else ""),
                    "excluded_unstaffed": excluded},
         "ranking": {"취향": "조건 충족 → 신뢰도 → (겨울) 실내 → 요청 단어 후기 수 → 장소명 후기 수 → 거리",
-                    "거리": "조건 충족 → 거리", "인기": "조건 충족 → 근거 있음 → 최근 2년 장소명 후기 수 → 거리"}[sort] + " (계절 운영 의심 공간은 같은 조건에서 뒤로)",
+                    "거리": "조건 충족 → 거리", "인기": "조건 충족 → 근거 있음 → 최근 2년 장소명 후기 수 → 거리"}[sort] + " (계절 운영 의심·늦은 시간 운영 확인 필요 공간은 같은 조건에서 뒤로)",
         "recommended": [c["name"] for c in shown if c["eligible"]][:3],
         "note": " ".join(notes) or None,
         "nearest": {"name": nearest["name"], "walk_min": nearest["walk_min"]},
@@ -701,13 +779,15 @@ async def find_spaces(
     sort: Annotated[str, Field(description="정렬 기준: 취향, 거리, 인기(최근 2년 후기 수)")] = "취향",
     free_only: Annotated[bool | str | None, Field(description="true이면 비용 없이 머물 수 있는 공간(도서관·공원·미술관·박물관 등)을 찾음")] = False,
     anchor2: Annotated[str | None, Field(description="두 번째 기준 장소의 정식 명칭(선택). 있으면 두 장소의 가운데 지점 근처를 찾음")] = None,
+    return_by: Annotated[str | None, Field(description="기준 장소로 돌아가야 하는 시각(선택). 'HH:MM' 형식. 예: 16:00. 오전·오후가 불분명하면 4:00처럼 적으면 지금 이후의 가까운 시각으로 계산")] = None,
 ) -> dict:
     """기준 장소(또는 두 기준 장소의 가운데 지점) 근처 머물 공간 후보(최대 6곳)와 후보별 최근 2년 이내 블로그 후기를 조회합니다.
 
     카카오 로컬 키워드 검색과 카카오 블로그 검색만 호출하며, 조회 전용입니다.
     반환값: status, 기준 장소, 검색 조건, 가장 가까운 후보, candidates 목록.
     candidates의 각 항목: 이름, 카테고리, 거리(m), 도보 시간(분), 머물 수 있는 시간(분), 비용 단서,
-    카카오맵 링크, 도보 길찾기 링크, 전화번호, 후기 목록(reviews), 조건 충족 여부(eligible), 신뢰도(confidence), 순위(rank).
+    카카오맵 링크, 도보 길찾기 링크, 전화번호, 후기 목록(reviews), 조건 충족 여부(eligible), 신뢰도(confidence), 순위(rank),
+    늦은 시간 운영 확인 필요(hours_check), return_by가 있으면 출발 시각(depart_at, 5분 단위 내림).
     후보는 서버가 정한 기준(ranking)으로 정렬되며, recommended는 조건을 충족한 상위 3곳의 이름입니다.
     협찬 문구가 있는 글과 2년이 지난 글은 근거에서 제외됩니다.
     후기 원문은 반환하지 않으며, 후기 근거는 서버가 정한 키워드 목록(조용함, 창가·전망 등)의 언급 건수와 후기 링크로만 제공됩니다.
@@ -716,12 +796,12 @@ async def find_spaces(
     as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
     moods_l, purposes_l = as_list(moods), as_list(purposes)
     free = free_only is True or str(free_only).strip().lower() in ("true", "1", "yes", "y", "예", "네")
-    texts = [str(anchor or ""), str(anchor2 or ""), str(space_type or ""), str(sort or ""), str(minutes or ""), str(free_only or "")] + [str(x) for x in moods_l + purposes_l]
+    texts = [str(anchor or ""), str(anchor2 or ""), str(return_by or ""), str(space_type or ""), str(sort or ""), str(minutes or ""), str(free_only or "")] + [str(x) for x in moods_l + purposes_l]
     try:
         if any(_suspicious(_clean(t)) for t in texts):
             result = {"status": "INVALID_INPUT", "message": "입력값에 검색 조건이 아닌 문장이 포함되어 검색하지 않았습니다."}
         else:
-            result = await run_find_spaces(anchor, space_type, minutes, moods_l, purposes_l, sort, free, anchor2)
+            result = await run_find_spaces(anchor, space_type, minutes, moods_l, purposes_l, sort, free, anchor2, return_by)
     except KakaoAuthError:
         result = {"status": "API_ERROR", "message": "장소 검색 서비스(카카오 API) 인증에 실패해 지금은 검색할 수 없습니다."}
     except Exception as e:  # 예상 못 한 오류도 에이전트가 멈추지 않게 상태로 돌려준다
