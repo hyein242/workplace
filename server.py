@@ -221,10 +221,13 @@ def _cost_flags(texts: list[str]) -> dict:
     return {"free": free, "paid": paid}
 
 
-def _cost_hint(category_full: str, flags: dict) -> str:
+def _cost_hint(category_full: str, flags: dict, name: str = "") -> str:
     """비용 단서. 카카오는 가격 정보를 주지 않으므로 '카테고리'와 '후기 언급'으로만 판단하고, 근거 수준을 그대로 밝힌다."""
-    if any(k in category_full for k in TIME_FEE_WORDS):
+    if any(k in category_full or k in name for k in TIME_FEE_WORDS):
         return "이용 시 비용(시간 요금)"
+    # 이름에 '공원'이 들어간 카페(예: 스타벅스 보라매공원점)를 공공 공간으로 보지 않도록 카페·음식점을 먼저 본다
+    if any(k in category_full for k in ("카페", "음식점", "술집", "제과", "베이커리")):
+        return "이용 시 비용(음료·식사)"
     if any(k in category_full for k in ("도서관", "공원", "산책로", "광장", "쉼터")):
         return "대체로 무료(공공 공간)"
     # 카페·음식점은 후기에 주변 전시 입장료 이야기가 섞여도 '음료·식사 비용'이 우선
@@ -320,7 +323,7 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
     # 사용자가 말한 분위기·목적 단어가 몇 건의 후기에 나오는지: 단어 자체는 돌려주지 않고 입력 순서대로 건수만
     request_match_counts = [sum(any(w and w in k["_text"] for w in group) for k in kept) for group in request_words]
     cost = _cost_flags([k["_text"] for k in kept])
-    reviews = [{key: k[key] for key in ("date", "url", "mentions_place", "evidence")} for k in kept[:2]]
+    reviews = [{key: k[key] for key in ("date", "url", "mentions_place")} for k in kept[:1]]
     return {"search_ok": True, "reviews": reviews,
             "valid_review_count": len(kept),
             "named_review_count": sum(k["mentions_place"] for k in kept),
@@ -399,13 +402,17 @@ def _walk_route_url(base: dict, doc: dict) -> str:
         return ""
     def part(name: str, y: float, x: float) -> str:
         label = re.sub(r"[,/]", " ", _safe_label(name, 40)).strip() or "장소"
-        return f"{quote(label)},{y:.7f},{x:.7f}"
-    return f"https://map.kakao.com/link/by/walk/{part(base.get('place_name', ''), fy, fx)}/{part(doc.get('place_name', ''), ty, tx)}"
+        return f"{quote(label)},{y:.6f},{x:.6f}"
+    # 결과 크기를 줄이려고 출발지 이름은 짧게, 도착지 이름은 20자까지만 쓴다
+    return f"https://map.kakao.com/link/by/walk/{part('출발', fy, fx)}/{part(doc.get('place_name', '')[:20], ty, tx)}"
 
 
 def _setting(doc: dict) -> str:
-    """실내/실외 구분: 공원·광장류는 실외, 나머지는 실내로 본다."""
-    text = (doc.get("category_name") or "") + " " + (doc.get("place_name") or "")
+    """실내/실외 구분: 공원·광장류는 실외, 나머지는 실내로 본다. 카페·음식점은 이름에 '공원'이 있어도 실내."""
+    category = doc.get("category_name") or ""
+    if any(w in category for w in ("카페", "음식점", "술집", "제과", "베이커리")):
+        return "실내"
+    text = category + " " + (doc.get("place_name") or "")
     return "실외" if any(w in text for w in OUTDOOR_WORDS) else "실내"
 
 
@@ -483,7 +490,8 @@ def _rank_key(c: dict, sort: str, prefer_indoor: bool):
     if sort == "거리":
         return (eligible, c["distance_m"])
     if sort == "인기":
-        return (eligible, -c.get("named_review_count", 0), c["distance_m"])
+        unknown = 1 if c["confidence"] == "확인 안 됨" else 0
+        return (eligible, unknown, -c.get("named_review_count", 0), c["distance_m"])
     indoor = 0 if (prefer_indoor and c["setting"] == "실내") else 1
     return (eligible, -CONF_RANK[c["confidence"]], indoor, -sum(c.get("request_match_counts") or []),
             -c.get("named_review_count", 0), c["distance_m"])
@@ -583,7 +591,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
             "walk_min": walk,
             "stay_min": stay,
             "enough_time": (stay is None) or (stay >= 15),
-            "cost_hint": _cost_hint((d.get("category_name") or "") + " " + (d.get("place_name") or ""), cost),
+            "cost_hint": _cost_hint(d.get("category_name") or "", cost, d.get("place_name") or ""),
             "place_url": _kakao_url(d.get("place_url", "")),
             "route_url": _walk_route_url(first, d),
             "phone": _safe_phone(d.get("phone", "")),
@@ -603,7 +611,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     for i, c in enumerate(candidates, 1):
         c["rank"] = i
     nearest = min(candidates, key=lambda c: c["distance_m"])
-    shown = candidates[:6]
+    shown = candidates[:4]   # 에이전트가 받는 결과가 잘리지 않도록 상위 4곳만 보낸다
     anchor_out = {"name": _safe_label(base.get("place_name", ""), 60)}
     if second is not None:
         anchor_out["between"] = [_safe_label(first.get("place_name", "")), _safe_label(second.get("place_name", ""))]
@@ -619,7 +627,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
                    "remaining_min": minutes, "walk_basis": "직선거리×1.3 보정, 분당 67m",
                    "excluded_unstaffed": excluded},
         "ranking": {"취향": "조건 충족 → 신뢰도 → (겨울) 실내 → 요청 단어 후기 수 → 장소명 후기 수 → 거리",
-                    "거리": "조건 충족 → 거리", "인기": "조건 충족 → 최근 2년 장소명 후기 수 → 거리"}[sort],
+                    "거리": "조건 충족 → 거리", "인기": "조건 충족 → 근거 있음 → 최근 2년 장소명 후기 수 → 거리"}[sort],
         "recommended": [c["name"] for c in shown if c["eligible"]][:3],
         "note": " ".join(notes) or None,
         "nearest": {"name": nearest["name"], "walk_min": nearest["walk_min"]},
