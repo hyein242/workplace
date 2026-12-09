@@ -1,0 +1,25 @@
+{
+  "description": "틈플 정확도 측정용 테스트 질문 15개. 지역·공간 종류·무료 여부·시간·정렬을 섞었다.",
+  "criteria": {
+    "stayable": "사람이 머물 수 있는 곳인가 (주차장·사무실·무인시설·폐업 아님)",
+    "type_match": "요청한 공간 종류와 맞는가 (종류를 정하지 않았으면 통과)",
+    "condition_match": "무료 요청이면 무료 단서가 있는가 / 남은 시간 안에 왕복 후 머물 수 있는가 / 거리순 요청이면 가까운 순인가"
+  },
+  "cases": [
+    {"id": "C01", "query": "국립현대미술관 서울관 근처 1시간, 조용한 카페", "expect": {"type": "카페", "free": false}},
+    {"id": "C02", "query": "합정역 근처 40분, 돈 안 쓰고 쉬어 갈 곳 알려줘", "expect": {"type": null, "free": true}},
+    {"id": "C03", "query": "강남역 근처 20분 남았는데 서점 있어?", "expect": {"type": "서점", "free": false}},
+    {"id": "C04", "query": "리움미술관 근처 카페 가까운 순으로, 30분 비어", "expect": {"type": "카페", "free": false, "sort": "거리"}},
+    {"id": "C05", "query": "성수역 근처 1시간 반, 콘센트 있고 작업하기 좋은 카페", "expect": {"type": "카페", "free": false}},
+    {"id": "C06", "query": "서울역 근처 30분, 무료로 앉아 있을 곳", "expect": {"type": null, "free": true}},
+    {"id": "C07", "query": "잠실역 근처 1시간, 아이와 함께 갈 만한 박물관", "expect": {"type": "박물관", "free": false}},
+    {"id": "C08", "query": "여의도역 근처 45분, 산책할 공원", "expect": {"type": "공원", "free": false}},
+    {"id": "C09", "query": "홍대입구역 근처 1시간, 갤러리 구경하고 싶어", "expect": {"type": "갤러리", "free": false}},
+    {"id": "C10", "query": "광화문 근처 2시간, 책 읽을 도서관", "expect": {"type": "도서관", "free": false}},
+    {"id": "C11", "query": "신촌역 근처 30분, 혼자 밥 먹기 좋은 곳", "expect": {"type": "식사", "free": false}},
+    {"id": "C12", "query": "을지로3가역 근처 1시간, 말차 맛있는 찻집", "expect": {"type": "카페", "free": false}},
+    {"id": "C13", "query": "건대입구역 근처 50분, 돈 없이 시간 보낼 곳", "expect": {"type": null, "free": true}},
+    {"id": "C14", "query": "판교역 근처 1시간, 노트북 하기 좋은 카페", "expect": {"type": "카페", "free": false}},
+    {"id": "C15", "query": "혜화역 근처 40분, 조용한 서점", "expect": {"type": "서점", "free": false}}
+  ]
+}
