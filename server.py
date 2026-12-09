@@ -50,7 +50,13 @@ CATEGORY_OK = {
     "갤러리": ("갤러리", "미술관", "전시"), "미술관": ("미술관", "갤러리", "전시"),
     "박물관": ("박물관", "기념관", "전시"), "도서관": ("도서관",),
     "공원": ("공원", "광장", "산책로", "정원", "숲"), "맛집": ("음식점",),
+    "스터디카페": ("스터디", "독서실"), "보드게임카페": ("보드",), "PC방": ("PC방", "피시방"), "만화카페": ("만화",),
 }
+# 새로 추가한 종류는 카카오 카테고리 표기가 일정하지 않아 이름도 함께 본다
+NAME_CHECK_QUERIES = {"스터디카페", "보드게임카페", "PC방", "만화카페"}
+# 일반 카페 요청에서는 빼는 '테마형' 카페 (키즈카페는 아이 동반 요청이면 허용)
+THEME_CAFE_WORDS = ("스터디", "독서실", "만화", "보드", "PC방", "피시방")
+TIME_FEE_WORDS = ("스터디", "독서실", "만화", "보드", "PC방", "피시방")
 # 검색어별로 '그 종류가 아닌 것'을 뺀다: 카카오는 카페를 '음식점 > 카페'로 분류하므로 식사에서는 카페류를 뺀다
 CATEGORY_EXCLUDE = {"맛집": ("카페", "디저트", "제과", "베이커리", "아이스크림")}
 KID_WORDS = ("아이", "아기", "어린이", "키즈", "유아")
@@ -63,7 +69,9 @@ REVIEW_YEARS = 2             # 최근 2년 이내 글만 근거로 인정
 AD_WORDS = ("협찬", "체험단", "제공받아", "제공 받아", "원고료", "소정의", "지원받아", "지원 받아")
 TEA_WORDS = ("차", "티", "녹차", "홍차", "말차", "전통차")
 TYPE_TO_QUERY = {"카페": "카페", "서점": "서점", "갤러리": "갤러리", "공원": "공원", "식사": "맛집",
-                 "도서관": "도서관", "미술관": "미술관", "박물관": "박물관"}
+                 "도서관": "도서관", "미술관": "미술관", "박물관": "박물관", "스터디카페": "스터디카페"}
+# 시간 때울 놀거리: 한꺼번에 찾는다
+PLAY_QUERIES = ["보드게임카페", "PC방", "만화카페"]
 # 돈 없이 머물 수 있는 공간: 종류를 정하지 않았으면 이 네 가지를 한꺼번에 찾는다
 FREE_QUERIES = ["도서관", "공원", "미술관", "박물관"]
 FREE_FRIENDLY = {"공원", "도서관", "갤러리", "미술관", "박물관", "서점"}
@@ -215,6 +223,8 @@ def _cost_flags(texts: list[str]) -> dict:
 
 def _cost_hint(category_full: str, flags: dict) -> str:
     """비용 단서. 카카오는 가격 정보를 주지 않으므로 '카테고리'와 '후기 언급'으로만 판단하고, 근거 수준을 그대로 밝힌다."""
+    if any(k in category_full for k in TIME_FEE_WORDS):
+        return "이용 시 비용(시간 요금)"
     if any(k in category_full for k in ("도서관", "공원", "산책로", "광장", "쉼터")):
         return "대체로 무료(공공 공간)"
     # 카페·음식점은 후기에 주변 전시 입장료 이야기가 섞여도 '음료·식사 비용'이 우선
@@ -321,11 +331,13 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
 
 def _plan_queries(space_type: str, purposes: list[str], free_only: bool) -> tuple[list[str], str | None]:
     if not free_only:
+        if space_type == "놀거리":
+            return list(PLAY_QUERIES), None
         return [_query_for(space_type, purposes)], None
     if space_type in FREE_FRIENDLY:
         return [TYPE_TO_QUERY[space_type]], None
     note = None
-    if space_type in ("카페", "식사"):
+    if space_type in ("카페", "식사", "스터디카페", "놀거리"):
         note = f"{space_type}은(는) 보통 비용이 들어서, 돈 없이 머물 수 있는 공간(도서관·공원·미술관·박물관)으로 대신 찾았습니다."
     return list(FREE_QUERIES), note
 
@@ -335,7 +347,7 @@ def _unstaffed(doc: dict) -> bool:
     return any(_norm(w) in name for w in UNSTAFFED_WORDS)
 
 
-def _stayable(doc: dict) -> bool:
+def _stayable(doc: dict, wants_kids: bool = False) -> bool:
     """찾은 검색어의 종류와 카테고리가 맞고, 주차장·사무실 같은 비체류 시설이 아닌지."""
     category = doc.get("category_name") or ""
     name = doc.get("place_name") or ""
@@ -344,8 +356,16 @@ def _stayable(doc: dict) -> bool:
     q = doc.get("_q", "")
     if any(w in category for w in CATEGORY_EXCLUDE.get(q, ())):
         return False
+    if q in ("카페", "찻집"):
+        if any(w in category or w in name for w in THEME_CAFE_WORDS):
+            return False
+        if not wants_kids and ("키즈" in category or "키즈" in name):
+            return False
     allowed = CATEGORY_OK.get(q)
-    return True if allowed is None else any(w in category for w in allowed)
+    if allowed is None:
+        return True
+    hay = category + " " + name if q in NAME_CHECK_QUERIES else category
+    return any(w in hay for w in allowed)
 
 
 def _dedupe_same_place(docs: list[dict]) -> list[dict]:
@@ -355,7 +375,7 @@ def _dedupe_same_place(docs: list[dict]) -> list[dict]:
     for d in docs:  # 이미 거리순
         tokens = (d.get("place_name") or "").split()
         key = tokens[0] if tokens and len(tokens[0]) >= 4 and tokens[0].lower() not in GENERIC_FIRST_TOKENS else None
-        if key and key in seen:
+        if key and any(key in k or k in key for k in seen):
             continue
         if key:
             seen.add(key)
@@ -419,7 +439,7 @@ async def _nearby(client: httpx.AsyncClient, queries: list[str], base: dict, rad
 
 
 # ---------------------------------------------------------------- 입력값 정리
-ALLOWED_TYPES = set(TYPE_TO_QUERY) | {"기타"}
+ALLOWED_TYPES = set(TYPE_TO_QUERY) | {"기타", "놀거리"}
 
 
 def _sanitize(anchor: str, space_type: str, minutes: Any, moods: list, purposes: list, sort: str):
@@ -432,16 +452,49 @@ def _sanitize(anchor: str, space_type: str, minutes: Any, moods: list, purposes:
         minutes = None
     moods = [str(m)[:20] for m in (moods or [])][:5]
     purposes = [str(p)[:20] for p in (purposes or [])][:5]
-    sort = "거리" if sort == "거리" else "취향"
+    sort = sort if sort in ("거리", "인기") else "취향"
     return anchor, space_type, minutes, moods, purposes, sort
 
 
 # ---------------------------------------------------------------- 도구 본체
+def _meters(a: dict, b: dict) -> float:
+    """두 좌표 사이 직선거리(m). 하버사인 공식."""
+    lat1, lon1, lat2, lon2 = map(math.radians, (float(a["y"]), float(a["x"]), float(b["y"]), float(b["x"])))
+    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 2 * 6371000 * math.asin(math.sqrt(h))
+
+
+MAX_BETWEEN_M = 3000          # 두 기준 장소가 이보다 멀면 '가운데'가 걸어서 갈 곳이 아니므로 첫 장소 기준으로 찾는다
+FREE_HINTS = ("대체로 무료(공공 공간)", "후기에 무료 언급", "구경은 무료(구매 시 비용)")
+CONF_RANK = {"높음": 2, "보통": 1, "확인 안 됨": 0}
+
+
+def _confidence(c: dict, has_request: bool) -> str:
+    """신뢰도: 요청 단어가 있으면 그 단어가 나온 후기 수, 없으면 장소명이 나온 후기 수로 정한다."""
+    n = max(c.get("request_match_counts") or [0]) if has_request else c.get("named_review_count", 0)
+    level = "높음" if n >= 2 else "보통" if n == 1 else "확인 안 됨"
+    if level == "높음" and c.get("named_review_count", 0) == 0:
+        level = "보통"
+    return level
+
+
+def _rank_key(c: dict, sort: str, prefer_indoor: bool):
+    eligible = 0 if c["eligible"] else 1
+    if sort == "거리":
+        return (eligible, c["distance_m"])
+    if sort == "인기":
+        return (eligible, -c.get("named_review_count", 0), c["distance_m"])
+    indoor = 0 if (prefer_indoor and c["setting"] == "실내") else 1
+    return (eligible, -CONF_RANK[c["confidence"]], indoor, -sum(c.get("request_match_counts") or []),
+            -c.get("named_review_count", 0), c["distance_m"])
+
+
 async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
                           moods: list[str], purposes: list[str], sort: str,
-                          free_only: bool = False) -> dict:
+                          free_only: bool = False, anchor2: str | None = None) -> dict:
     anchor, space_type, minutes, moods, purposes, sort = _sanitize(
         anchor, space_type, minutes, moods, purposes, sort)
+    anchor2 = re.sub(r"\s+", " ", str(anchor2 or "")).strip()[:50]
     key = os.environ.get("KAKAO_REST_KEY", "").strip()
     if not key and _TEST_TRANSPORT is None:
         return {"status": "ERROR", "message": "서버에 KAKAO_REST_KEY 시크릿이 설정되지 않았습니다."}
@@ -452,24 +505,40 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     cutoff = now - timedelta(days=365 * REVIEW_YEARS)
     radius = _radius_for(minutes)
     queries, note = _plan_queries(space_type, purposes or [], free_only)
-    max_candidates = 5 if sort == "거리" else 6
+    pool_size = {"거리": 5, "인기": 10}.get(sort, 8)
+    notes = [note] if note else []
 
     async with httpx.AsyncClient(
         headers={"Authorization": f"KakaoAK {key}"},
         timeout=httpx.Timeout(6.0),
         transport=_TEST_TRANSPORT,
     ) as client:
-        base = await _find_anchor(client, anchor)
-        if base is None:
+        first = await _find_anchor(client, anchor)
+        if first is None:
             return {"status": "ANCHOR_NOT_FOUND",
                     "message": "입력한 기준 장소의 위치를 찾지 못했습니다."}
+        base, second, anchor_ids = first, None, {first.get("id")}
+        if anchor2:
+            second = await _find_anchor(client, anchor2)
+            if second is None:
+                notes.append("두 번째 기준 장소를 찾지 못해 첫 번째 장소 근처로 찾았습니다.")
+            elif _meters(first, second) > MAX_BETWEEN_M:
+                notes.append("두 기준 장소가 3km 넘게 떨어져 있어 걸어서 갈 가운데 지점이 없으므로 첫 번째 장소 근처로 찾았습니다.")
+                second = None
+            else:
+                gap = _meters(first, second)
+                base = {"id": None, "place_name": _safe_label(first.get("place_name", ""), 25) + "·" + _safe_label(second.get("place_name", ""), 25) + " 사이",
+                        "x": str((float(first["x"]) + float(second["x"])) / 2),
+                        "y": str((float(first["y"]) + float(second["y"])) / 2)}
+                anchor_ids.add(second.get("id"))
+                radius = max(radius, min(int(gap / 2) + 300, MAX_RADIUS))
 
         wants_kids = any(k in str(w) for w in (moods + purposes) for k in KID_WORDS)
 
         def usable(found: list[dict]) -> tuple[list[dict], int]:
-            # 기준 장소 자기 자신과 무인 시설은 후보에서 뺀다
-            others = [d for d in found if d.get("id") != base.get("id")]
-            kept = [d for d in others if not _unstaffed(d) and _stayable(d)
+            # 기준 장소 자기 자신과 무인·비체류 시설, 다른 종류, 같은 장소의 부속 시설은 후보에서 뺀다
+            others = [d for d in found if d.get("id") not in anchor_ids]
+            kept = [d for d in others if not _unstaffed(d) and _stayable(d, wants_kids)
                     and (wants_kids or not any(w in (d.get("place_name") or "") for w in KID_PLACE_WORDS))]
             kept = _dedupe_same_place(kept)
             return kept, len(others) - len(kept)
@@ -479,10 +548,10 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         if len(docs) < MIN_CANDIDATES and radius < MAX_RADIUS:  # 쓸 만한 곳이 적으면 한 번만 넓혀 본다
             radius_used = min(radius * 2, MAX_RADIUS)
             docs, excluded = usable(await _nearby(client, queries, base, radius_used))
-        docs = docs[:max_candidates]
+        docs = docs[:pool_size]
         if not docs:
             return {"status": "NO_PLACES",
-                    "anchor": {"name": _safe_label(base.get("place_name", "")), "address": _safe_label(base.get("address_name", ""), 80)},
+                    "anchor": {"name": _safe_label(base.get("place_name", ""))},
                     "message": f"반경 {radius_used}m 안에서 조건에 맞는 장소를 찾지 못했습니다."}
 
         # 핵심: 후보별 블로그 검색을 '동시에' 실행
@@ -492,43 +561,69 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
 
     candidates = []
     for d, b in zip(docs, blogs):
-        dist = int(d.get("distance") or 0)
-        walk = _walk_min(dist)
-        stay = (minutes - walk * 2) if minutes is not None else None
+        try:
+            between = second is not None and bool(_meters(first, d) >= 0)
+        except (KeyError, TypeError, ValueError):
+            between = False
+        if between:
+            w1, w2 = _walk_min(int(_meters(first, d))), _walk_min(int(_meters(second, d)))
+            walk = w1
+            stay = (minutes - w1 - w2) if minutes is not None else None   # 첫 장소 → 이곳 → 두 번째 장소
+            walk_from = [w1, w2]
+        else:
+            walk = _walk_min(int(d.get("distance") or 0))
+            stay = (minutes - walk * 2) if minutes is not None else None
+            walk_from = None
         cost = b.pop("_cost")
-        candidates.append({
+        c = {
             "name": _safe_label(d.get("place_name", "")),
             "category": _safe_label((d.get("category_name") or "").split(" > ")[-1], 30),
-            "distance_m": dist,
+            "distance_m": int(d.get("distance") or 0),
             "setting": _setting(d),
             "walk_min": walk,
             "stay_min": stay,
             "enough_time": (stay is None) or (stay >= 15),
-            "cost_hint": _cost_hint(d.get("category_name", ""), cost),
+            "cost_hint": _cost_hint((d.get("category_name") or "") + " " + (d.get("place_name") or ""), cost),
             "place_url": _kakao_url(d.get("place_url", "")),
-            "route_url": _walk_route_url(base, d),
+            "route_url": _walk_route_url(first, d),
             "phone": _safe_phone(d.get("phone", "")),
             **b,
-        })
+        }
+        if walk_from:
+            c["walk_from_anchors"] = walk_from
+        c["eligible"] = c["enough_time"] and (not free_only or c["cost_hint"] in FREE_HINTS)
+        c["confidence"] = _confidence(c, bool(request_words))
+        if c["name"]:
+            candidates.append(c)
 
-    candidates = [c for c in candidates if c["name"]]
     if not candidates:
         return {"status": "NO_PLACES", "message": "조건에 맞는 장소를 찾지 못했습니다."}
+    prefer_indoor = _season(now) == "겨울" and space_type != "공원"
+    candidates.sort(key=lambda c: _rank_key(c, sort, prefer_indoor))
+    for i, c in enumerate(candidates, 1):
+        c["rank"] = i
     nearest = min(candidates, key=lambda c: c["distance_m"])
+    shown = candidates[:6]
+    anchor_out = {"name": _safe_label(base.get("place_name", ""), 60)}
+    if second is not None:
+        anchor_out["between"] = [_safe_label(first.get("place_name", "")), _safe_label(second.get("place_name", ""))]
     return {
         "status": "OK",
         "request_match_order": "moods, purposes 순서",
         "today": now.strftime("%Y-%m-%d"),
         "review_cutoff": cutoff.strftime("%Y-%m-%d"),
-        "anchor": {"name": _safe_label(base.get("place_name", ""))},
+        "anchor": anchor_out,
         "season": _season(now),
-        "time_cautions": _time_cautions(now, [c["category"] for c in candidates]),
+        "time_cautions": _time_cautions(now, [c["category"] for c in shown]),
         "search": {"queries": queries, "radius_m": radius_used, "sort": sort, "free_only": free_only,
                    "remaining_min": minutes, "walk_basis": "직선거리×1.3 보정, 분당 67m",
                    "excluded_unstaffed": excluded},
-        "note": note,
+        "ranking": {"취향": "조건 충족 → 신뢰도 → (겨울) 실내 → 요청 단어 후기 수 → 장소명 후기 수 → 거리",
+                    "거리": "조건 충족 → 거리", "인기": "조건 충족 → 최근 2년 장소명 후기 수 → 거리"}[sort],
+        "recommended": [c["name"] for c in shown if c["eligible"]][:3],
+        "note": " ".join(notes) or None,
         "nearest": {"name": nearest["name"], "walk_min": nearest["walk_min"]},
-        "candidates": candidates,
+        "candidates": shown,
     }
 
 
@@ -538,31 +633,34 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
 )
 async def find_spaces(
     anchor: Annotated[str, Field(description="기준 장소의 정식 명칭. 예: 국립현대미술관 서울관")],
-    space_type: Annotated[str, Field(description="공간 종류: 카페, 서점, 갤러리, 공원, 도서관, 미술관, 박물관, 식사, 기타")] = "카페",
+    space_type: Annotated[str, Field(description="공간 종류: 카페, 서점, 갤러리, 공원, 도서관, 미술관, 박물관, 식사, 스터디카페, 놀거리(보드게임카페·PC방·만화카페), 기타")] = "카페",
     minutes: Annotated[int | str | None, Field(description="남는 시간(분). 0~600")] = None,
     moods: Annotated[list[str] | str | None, Field(description="원하는 분위기 단어 목록. 예: 조용한, 창가")] = None,
     purposes: Annotated[list[str] | str | None, Field(description="원하는 메뉴나 목적 목록. 예: 말차, 책 읽기")] = None,
-    sort: Annotated[str, Field(description="정렬 기준: 취향 또는 거리")] = "취향",
+    sort: Annotated[str, Field(description="정렬 기준: 취향, 거리, 인기(최근 2년 후기 수)")] = "취향",
     free_only: Annotated[bool | str | None, Field(description="true이면 비용 없이 머물 수 있는 공간(도서관·공원·미술관·박물관 등)을 찾음")] = False,
+    anchor2: Annotated[str | None, Field(description="두 번째 기준 장소의 정식 명칭(선택). 있으면 두 장소의 가운데 지점 근처를 찾음")] = None,
 ) -> dict:
-    """기준 장소 반경 안의 머물 공간 후보(최대 6곳)와 후보별 최근 2년 이내 블로그 후기를 조회합니다.
+    """기준 장소(또는 두 기준 장소의 가운데 지점) 근처 머물 공간 후보(최대 6곳)와 후보별 최근 2년 이내 블로그 후기를 조회합니다.
 
     카카오 로컬 키워드 검색과 카카오 블로그 검색만 호출하며, 조회 전용입니다.
     반환값: status, 기준 장소, 검색 조건, 가장 가까운 후보, candidates 목록.
     candidates의 각 항목: 이름, 카테고리, 거리(m), 도보 시간(분), 머물 수 있는 시간(분), 비용 단서,
-    카카오맵 링크, 후기 목록(reviews). 협찬 문구가 있는 글과 2년이 지난 글은 근거에서 제외됩니다.
+    카카오맵 링크, 도보 길찾기 링크, 전화번호, 후기 목록(reviews), 조건 충족 여부(eligible), 신뢰도(confidence), 순위(rank).
+    후보는 서버가 정한 기준(ranking)으로 정렬되며, recommended는 조건을 충족한 상위 3곳의 이름입니다.
+    협찬 문구가 있는 글과 2년이 지난 글은 근거에서 제외됩니다.
     후기 원문은 반환하지 않으며, 후기 근거는 서버가 정한 키워드 목록(조용함, 창가·전망 등)의 언급 건수와 후기 링크로만 제공됩니다.
     """
     started = time.perf_counter()
     as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
     moods_l, purposes_l = as_list(moods), as_list(purposes)
     free = free_only is True or str(free_only).strip().lower() in ("true", "1", "yes", "y", "예", "네")
-    texts = [str(anchor or ""), str(space_type or ""), str(sort or ""), str(minutes or ""), str(free_only or "")] + [str(x) for x in moods_l + purposes_l]
+    texts = [str(anchor or ""), str(anchor2 or ""), str(space_type or ""), str(sort or ""), str(minutes or ""), str(free_only or "")] + [str(x) for x in moods_l + purposes_l]
     try:
         if any(_suspicious(_clean(t)) for t in texts):
             result = {"status": "INVALID_INPUT", "message": "입력값에 검색 조건이 아닌 문장이 포함되어 검색하지 않았습니다."}
         else:
-            result = await run_find_spaces(anchor, space_type, minutes, moods_l, purposes_l, sort, free)
+            result = await run_find_spaces(anchor, space_type, minutes, moods_l, purposes_l, sort, free, anchor2)
     except KakaoAuthError:
         result = {"status": "API_ERROR", "message": "장소 검색 서비스(카카오 API) 인증에 실패해 지금은 검색할 수 없습니다."}
     except Exception as e:  # 예상 못 한 오류도 에이전트가 멈추지 않게 상태로 돌려준다
