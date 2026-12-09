@@ -487,6 +487,21 @@ WINTER_CLOSED_WORDS = ("책마당", "야외도서관", "물놀이", "해수욕�
 SUMMER_CLOSED_WORDS = ("썰매", "스케이트장", "빙상")
 
 
+# 분위기·이용 목적 키워드는 같은 뜻의 표현도 함께 센다 (예: '책 읽기' ↔ '독서'). 메뉴(말차 등)는 넓히지 않는다.
+EXPANDABLE_LABELS = ("조용함", "창가·전망", "넓은 공간", "편한 좌석", "작업하기 좋음", "콘센트·와이파이", "혼자 가기 좋음",
+                     "책 읽기 좋음", "아늑함", "인테리어", "자연·녹음", "오래 머물기 편함", "아이와 함께", "반려동물 동반")
+
+
+def _expand_request(word: str) -> list[str]:
+    """요청 단어 → 검색 조각 목록. '조용한' → '조용', 그리고 같은 뜻의 사전 표현을 덧붙인다."""
+    group = [word, word[:-1] if len(word) >= 3 else word]
+    for label in EXPANDABLE_LABELS:
+        keys = EVIDENCE_VOCAB[label]
+        if any(k in word or (len(word) >= 2 and word[:2] in k) for k in keys):
+            group += [k for k in keys if k not in group]
+    return group
+
+
 def _headline(evidence_counts: dict, free_only: bool) -> dict | None:
     """요청 단어가 없을 때 보여 줄 대표 근거: 머물 이유가 되는 키워드 중 가장 많이 언급된 것(2건 이상)."""
     allowed = [(k, v) for k, v in (evidence_counts or {}).items()
@@ -591,7 +606,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
 
         # 핵심: 후보별 블로그 검색을 '동시에' 실행
         # 요청 단어(분위기·목적)를 검색용 조각으로: '조용한' → '조용' 처럼 끝 글자를 뗀 형태도 함께 본다
-        request_words = [[w, w[:-1] if len(w) >= 3 else w] for w in [str(x).strip() for x in (moods + purposes)] if w]
+        request_words = [_expand_request(w) for w in [str(x).strip() for x in (moods + purposes)] if w]
         blogs = await asyncio.gather(*(_blog_for(client, d, cutoff, request_words) for d in docs))
 
     candidates = []
