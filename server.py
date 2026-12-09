@@ -482,6 +482,9 @@ FREE_HINTS = ("대체로 무료(공공 공간)", "후기에 무료 언급", "구
 CONF_RANK = {"높음": 2, "보통": 1, "확인 안 됨": 0}
 # 대표 근거에서 빼는 키워드: 길 안내·불만성 언급이라 '머물 이유'가 아니다 (사용자가 요청하면 request_match로 따로 센다)
 HEADLINE_SKIP = ("주차", "화장실", "붐빔·소음", "노키즈")
+# 카페·음식점이 아닌 곳(공원·도서관·갤러리)의 후기에는 근처 맛집·카페 이야기가 섞이므로 대표 근거에서 뺀다
+FOOD_LABELS = ("식사", "커피", "디저트·빵")
+FOOD_PLACE_WORDS = ("카페", "음식점", "술집", "제과", "베이커리")
 # 계절에 따라 운영하지 않을 수 있는 공간 (카카오 API는 운영 기간을 주지 않아 이름으로만 일부 감지)
 WINTER_CLOSED_WORDS = ("책마당", "야외도서관", "물놀이", "해수욕장", "캠핑장", "야시장", "분수", "수영장")
 SUMMER_CLOSED_WORDS = ("썰매", "스케이트장", "빙상")
@@ -502,10 +505,13 @@ def _expand_request(word: str) -> list[str]:
     return group
 
 
-def _headline(evidence_counts: dict, free_only: bool) -> dict | None:
-    """요청 단어가 없을 때 보여 줄 대표 근거: 머물 이유가 되는 키워드 중 가장 많이 언급된 것(2건 이상)."""
+def _headline(evidence_counts: dict, free_only: bool, category: str = "") -> dict | None:
+    """요청 단어가 없을 때 보여 줄 대표 근거: 머물 이유가 되는 키워드 중 가장 많이 언급된 것(2건 이상).
+    먹고 마시는 곳이 아니면 식사·커피·디저트 언급은 주변 가게 이야기일 가능성이 커서 뺀다."""
+    is_food_place = any(w in (category or "") for w in FOOD_PLACE_WORDS)
     allowed = [(k, v) for k, v in (evidence_counts or {}).items()
-               if k not in HEADLINE_SKIP and (k != "무료 이용" or free_only)]
+               if k not in HEADLINE_SKIP and (k != "무료 이용" or free_only)
+               and (is_food_place or k not in FOOD_LABELS)]
     if not allowed:
         return None
     k, v = max(allowed, key=lambda kv: kv[1])
@@ -555,7 +561,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     cutoff = now - timedelta(days=365 * REVIEW_YEARS)
     radius = _radius_for(minutes)
     queries, note = _plan_queries(space_type, purposes or [], free_only)
-    pool_size = {"거리": 5, "인기": 10}.get(sort, 8)
+    # 거리순도 8곳을 본다: 가까운 곳 몇 곳이 조건 탈락하면 5곳만으로는 추천이 2곳으로 줄었다(12/9 합정 실측)
+    pool_size = {"인기": 10}.get(sort, 8)
     notes = [note] if note else []
 
     async with httpx.AsyncClient(
@@ -644,7 +651,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
             c["walk_from_anchors"] = walk_from
         c["eligible"] = c["enough_time"] and (not free_only or c["cost_hint"] in FREE_HINTS)
         c["confidence"] = _confidence(c, bool(request_words))
-        c["headline"] = None if request_words else _headline(c.get("evidence_counts"), free_only)
+        c["headline"] = None if request_words else _headline(c.get("evidence_counts"), free_only,
+                                                                  d.get("category_name") or "")
         c["seasonal_caution"] = _seasonal_caution(c["name"], _season(now))
         if c["name"]:
             candidates.append(c)
