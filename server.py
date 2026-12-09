@@ -480,6 +480,26 @@ def _meters(a: dict, b: dict) -> float:
 MAX_BETWEEN_M = 3000          # 두 기준 장소가 이보다 멀면 '가운데'가 걸어서 갈 곳이 아니므로 첫 장소 기준으로 찾는다
 FREE_HINTS = ("대체로 무료(공공 공간)", "후기에 무료 언급", "구경은 무료(구매 시 비용)")
 CONF_RANK = {"높음": 2, "보통": 1, "확인 안 됨": 0}
+# 대표 근거에서 빼는 키워드: 길 안내·불만성 언급이라 '머물 이유'가 아니다 (사용자가 요청하면 request_match로 따로 센다)
+HEADLINE_SKIP = ("주차", "화장실", "붐빔·소음", "노키즈")
+# 계절에 따라 운영하지 않을 수 있는 공간 (카카오 API는 운영 기간을 주지 않아 이름으로만 일부 감지)
+WINTER_CLOSED_WORDS = ("책마당", "야외도서관", "물놀이", "해수욕장", "캠핑장", "야시장", "분수", "수영장")
+SUMMER_CLOSED_WORDS = ("썰매", "스케이트장", "빙상")
+
+
+def _headline(evidence_counts: dict, free_only: bool) -> dict | None:
+    """요청 단어가 없을 때 보여 줄 대표 근거: 머물 이유가 되는 키워드 중 가장 많이 언급된 것(2건 이상)."""
+    allowed = [(k, v) for k, v in (evidence_counts or {}).items()
+               if k not in HEADLINE_SKIP and (k != "무료 이용" or free_only)]
+    if not allowed:
+        return None
+    k, v = max(allowed, key=lambda kv: kv[1])
+    return {"label": k, "count": v} if v >= 2 else None
+
+
+def _seasonal_caution(name: str, season: str) -> bool:
+    words = WINTER_CLOSED_WORDS if season == "겨울" else SUMMER_CLOSED_WORDS if season == "여름" else ()
+    return any(w in (name or "") for w in words)
 
 
 def _confidence(c: dict, has_request: bool) -> str:
@@ -493,13 +513,14 @@ def _confidence(c: dict, has_request: bool) -> str:
 
 def _rank_key(c: dict, sort: str, prefer_indoor: bool):
     eligible = 0 if c["eligible"] else 1
+    seasonal = 1 if c.get("seasonal_caution") else 0   # 계절 운영 의심 공간은 뒤로
     if sort == "거리":
-        return (eligible, c["distance_m"])
+        return (eligible, seasonal, c["distance_m"])
     if sort == "인기":
         unknown = 1 if c["confidence"] == "확인 안 됨" else 0
-        return (eligible, unknown, -c.get("named_review_count", 0), c["distance_m"])
+        return (eligible, seasonal, unknown, -c.get("named_review_count", 0), c["distance_m"])
     indoor = 0 if (prefer_indoor and c["setting"] == "실내") else 1
-    return (eligible, -CONF_RANK[c["confidence"]], indoor, -sum(c.get("request_match_counts") or []),
+    return (eligible, seasonal, -CONF_RANK[c["confidence"]], indoor, -sum(c.get("request_match_counts") or []),
             -c.get("named_review_count", 0), c["distance_m"])
 
 
@@ -608,6 +629,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
             c["walk_from_anchors"] = walk_from
         c["eligible"] = c["enough_time"] and (not free_only or c["cost_hint"] in FREE_HINTS)
         c["confidence"] = _confidence(c, bool(request_words))
+        c["headline"] = None if request_words else _headline(c.get("evidence_counts"), free_only)
+        c["seasonal_caution"] = _seasonal_caution(c["name"], _season(now))
         if c["name"]:
             candidates.append(c)
 
@@ -634,7 +657,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
                    "remaining_min": minutes, "walk_basis": "직선거리×1.3 보정, 분당 67m",
                    "excluded_unstaffed": excluded},
         "ranking": {"취향": "조건 충족 → 신뢰도 → (겨울) 실내 → 요청 단어 후기 수 → 장소명 후기 수 → 거리",
-                    "거리": "조건 충족 → 거리", "인기": "조건 충족 → 근거 있음 → 최근 2년 장소명 후기 수 → 거리"}[sort],
+                    "거리": "조건 충족 → 거리", "인기": "조건 충족 → 근거 있음 → 최근 2년 장소명 후기 수 → 거리"}[sort] + " (계절 운영 의심 공간은 같은 조건에서 뒤로)",
         "recommended": [c["name"] for c in shown if c["eligible"]][:3],
         "note": " ".join(notes) or None,
         "nearest": {"name": nearest["name"], "walk_min": nearest["walk_min"]},
