@@ -69,11 +69,14 @@ CATEGORY_EXCLUDE = {"맛집": ("카페", "디저트", "제과", "베이커리", 
                     "갤러리": ("음식점",), "미술관": ("음식점",), "박물관": ("음식점",)}
 # 학교 도서관은 보통 외부인 이용이 제한된다
 RESTRICTED_LIBRARY_WORDS = ("학교",)
+# 입주민만 쓰는 경우가 많은 아파트 단지 안 작은도서관 (12/10 측정: 'e편한세상○○아파트작은도서관')
+APARTMENT_WORDS = ("아파트", "주공", "단지")
 KID_WORDS = ("아이", "아기", "어린이", "키즈", "유아")
 KID_PLACE_WORDS = ("어린이공원", "어린이놀이터", "놀이터")
 GENERIC_FIRST_TOKENS = {"카페", "갤러리", "서점", "도서관", "공원", "미술관", "박물관", "서울", "국립", "더", "the"}
 # 사람이 머무는 곳이 아닌 시설
 NON_STAY_WORDS = ("주차장", "주차", "매표소", "사무실", "사무국", "재단", "협회", "화장실", "출입구",
+                  "음수대", "운동기구", "안내소",
                   "정문", "후문", "정류장", "관리사무소", "물품보관", "ATM")
 REVIEW_YEARS = 2             # 최근 2년 이내 글만 근거로 인정
 AD_WORDS = ("협찬", "체험단", "제공받아", "제공 받아", "원고료", "소정의", "지원받아", "지원 받아")
@@ -369,7 +372,10 @@ def _stayable(doc: dict, wants_kids: bool = False) -> bool:
     q = doc.get("_q", "")
     if any(w in category for w in CATEGORY_EXCLUDE.get(q, ())):
         return False
-    if "도서관" in category and any(w in name for w in RESTRICTED_LIBRARY_WORDS):
+    if "도서관" in category and any(w in name for w in RESTRICTED_LIBRARY_WORDS + APARTMENT_WORDS):
+        return False
+    # 어린이 도서관은 아이 동반 요청일 때만 (12/10 측정: 어른의 공부·독서 요청에 어린이도서관이 섞임)
+    if "도서관" in category and not wants_kids and any(w in name or w in category for w in ("어린이", "키즈")):
         return False
     if q in ("카페", "찻집"):
         if any(w in category or w in name for w in THEME_CAFE_WORDS):
