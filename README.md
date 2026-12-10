@@ -71,7 +71,7 @@ Content-Type: application/json
    - 취향: 신뢰도 → (겨울) 실내 → 요청 단어 후기 수 → 장소명 후기 수 → 거리
    - 거리: 거리
    - 인기: 근거 있음 → 최근 2년 장소명 후기 수 → 거리
-   - 계절 운영 의심 공간(겨울의 책마당·물놀이장 등)과, 21시~9시의 도서관·미술관·박물관·서점(`hours_check`)은 같은 조건에서 뒤로 보냅니다. 빼지는 않습니다.
+   - 계절 운영 의심 공간(겨울의 책마당·청계천 야외도서관·물놀이장 등)과, 21시~9시의 도서관·미술관·박물관·서점(`hours_check`)은 같은 조건에서 뒤로 보냅니다. 빼지는 않습니다.
 8. **대표 근거:** 분위기·목적 요청이 없으면 가장 많이 언급된 키워드(2건 이상)를 고릅니다. 주차·화장실·붐빔·노키즈와, 음식점이 아닌 곳의 식사·커피·디저트 언급은 쓰지 않습니다.
 9. **바로 가기:** 카카오맵 장소 링크, 좌표로 만든 도보 길찾기 링크, 형식이 확인된 전화번호를 붙입니다.
 
@@ -119,7 +119,7 @@ powershell -ExecutionPolicy Bypass -File .\run_endpoint.ps1
 
 ```bash
 pip install -r requirements.txt uvicorn
-python tests/test_local.py       # 가짜 카카오 응답으로 92개 항목 점검
+python tests/test_local.py       # 가짜 카카오 응답으로 93개 항목 점검
 python tests/test_injection.py   # 입력값 주입 공격 14개 항목 점검
 ```
 

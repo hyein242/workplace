@@ -259,6 +259,7 @@ async def main():
                 "대표 근거: 무료 이용은 무료 요청일 때만": server._headline({"무료 이용": 5}, False) is None and server._headline({"무료 이용": 5}, True) == {"label": "무료 이용", "count": 5},
                 "요청 단어가 있으면 대표 근거 없음(요청 단어 근거 사용)": all(c["headline"] is None for c in data["candidates"]),
                 "계절 운영: 겨울 책마당·여름 썰매장 감지": server._seasonal_caution("광화문책마당", "겨울") and server._seasonal_caution("눈썰매장", "여름") and not server._seasonal_caution("광화문책마당", "봄가을") and not server._seasonal_caution("정독도서관", "겨울"),
+                "계절 운영: 서울야외도서관(청계천·서울광장) 겨울 감지": server._seasonal_caution("책읽는맑은냇가", "겨울") and server._seasonal_caution("책읽는 서울광장", "겨울") and not server._seasonal_caution("책읽는맑은냇가", "봄가을") and not server._seasonal_caution("서울도서관", "겨울"),
                 "계절 운영 의심 공간은 같은 조건에서 뒤로": server._rank_key({"eligible": True, "seasonal_caution": True, "confidence": "높음", "setting": "실외", "distance_m": 10, "named_review_count": 30}, "취향", True) > server._rank_key({"eligible": True, "seasonal_caution": False, "confidence": "확인 안 됨", "setting": "실외", "distance_m": 900, "named_review_count": 0}, "취향", True),
                 "요청 단어 확장: 책 읽기 → 독서도 셈": "독서" in server._expand_request("책 읽기") and "한적" in server._expand_request("조용한"),
                 "요청 단어 확장: 메뉴(말차)는 넓히지 않음": server._expand_request("말차") == ["말차", "말차"[:-1] if len("말차") >= 3 else "말차"],
