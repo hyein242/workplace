@@ -263,6 +263,7 @@ async def main():
                 "요청 단어 확장: 책 읽기 → 독서도 셈": "독서" in server._expand_request("책 읽기") and "한적" in server._expand_request("조용한"),
                 "요청 단어 확장: 메뉴(말차)는 넓히지 않음": server._expand_request("말차") == ["말차", "말차"[:-1] if len("말차") >= 3 else "말차"],
                 "학교 도서관 제외": not server._stayable({"_q": "도서관", "category_name": "사회,공공기관 > 도서관 > 대학도서관", "place_name": "건국대학교 상허기념도서관"}),
+                "기준 장소 지역(시·도 시·군·구)을 함께 돌려줌": bool(data["anchor"].get("area")) and len(data["anchor"]["area"].split()) <= 2,
                 "음수대는 머물 곳이 아님": not server._stayable({"_q": "공원", "category_name": "여행 > 공원 > 도시근린공원", "place_name": "창천근린공원 음수대"}),
                 "아파트 단지 작은도서관 제외": not server._stayable({"_q": "도서관", "category_name": "사회,공공기관 > 도서관 > 작은도서관", "place_name": "e편한세상우아아파트작은도서관"}),
                 "어린이도서관: 아이 동반 요청이 아니면 제외, 아이 동반이면 포함": not server._stayable({"_q": "도서관", "category_name": "사회,공공기관 > 도서관 > 어린이도서관", "place_name": "통인어린이작은도서관"}) and server._stayable({"_q": "도서관", "category_name": "사회,공공기관 > 도서관 > 어린이도서관", "place_name": "통인어린이작은도서관"}, True),

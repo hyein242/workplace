@@ -746,6 +746,10 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     nearest = min(candidates, key=lambda c: c["distance_m"])
     shown = candidates[:4]   # 에이전트가 받는 결과가 잘리지 않도록 상위 4곳만 보낸다
     anchor_out = {"name": _safe_label(base.get("place_name", ""), 60)}
+    # 같은 이름이 여러 지역에 있을 수 있으므로(예: '중앙도서관') 찾은 기준 장소의 시·도와 시·군·구를 함께 준다
+    area = " ".join((first.get("address_name") or first.get("road_address_name") or "").split()[:2])
+    if area:
+        anchor_out["area"] = _safe_label(area, 30)
     if second is not None:
         anchor_out["between"] = [_safe_label(first.get("place_name", "")), _safe_label(second.get("place_name", ""))]
     return {
