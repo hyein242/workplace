@@ -81,6 +81,13 @@ NON_STAY_WORDS = ("주차장", "주차", "매표소", "사무실", "사무국", 
 REVIEW_YEARS = 2             # 최근 2년 이내 글만 근거로 인정
 AD_WORDS = ("협찬", "체험단", "제공받아", "제공 받아", "원고료", "소정의", "지원받아", "지원 받아")
 TEA_WORDS = ("차", "티", "녹차", "홍차", "말차", "전통차")
+# 식사 요청의 메뉴(예: 순두부찌개)는 검색어로 쓴다 (12/11 추가). '맛집'으로만 찾으면 메뉴와 다른 식당이 추천되던 문제.
+# 12/11 카카오맵 확인: '봉천역 순두부찌개'는 메뉴에 순두부찌개가 있는 갈비·족발집까지 섞이고,
+# '봉천역 순두부'는 두부전문점이 나온다 → 핵심어('순두부')와 메뉴 전체('순두부찌개')로 함께 찾고, 전문점을 앞에 둔다.
+MENU_GENERIC_WORDS = {"식사", "밥", "맛집", "점심", "저녁", "아침", "혼밥", "한끼", "끼니", "식당", "외식",
+                      "데이트", "회식", "모임", "가성비", "배고파", "밥집", "한식", "양식", "중식", "일식"}
+MENU_SUFFIXES = ("찌개", "전골", "정식")
+MAX_MENU_TERMS = 2
 TYPE_TO_QUERY = {"카페": "카페", "서점": "서점", "갤러리": "갤러리", "공원": "공원", "식사": "맛집",
                  "도서관": "도서관", "미술관": "미술관", "박물관": "박물관", "스터디카페": "스터디카페",
                  "소품샵": "소품샵"}
@@ -173,6 +180,49 @@ def _radius_for(minutes: int | None) -> int:
     if minutes <= 60:
         return 700
     return 1200
+
+
+def _menu_terms(space_type: str, purposes: list[str]) -> list[str]:
+    """식사 요청에서 메뉴로 볼 단어(최대 2개). '밥', '점심'처럼 메뉴가 아닌 말은 뺀다."""
+    if space_type != "식사":
+        return []
+    out = []
+    for p in purposes:
+        w = re.sub(r"\s+", "", str(p))
+        if 2 <= len(w) <= 15 and w not in MENU_GENERIC_WORDS and w not in out:
+            out.append(w)
+    return out[:MAX_MENU_TERMS]
+
+
+def _menu_core(menu: str) -> str:
+    """'순두부찌개' → '순두부'. 줄이면 2글자 미만이 되는 경우는 그대로 둔다."""
+    for suf in MENU_SUFFIXES:
+        if menu.endswith(suf) and len(menu) - len(suf) >= 2:
+            return menu[: -len(suf)]
+    return menu
+
+
+def _menu_queries(menus: list[str]) -> list[str]:
+    qs: list[str] = []
+    for m in menus:
+        for q in (_menu_core(m), m):
+            if q not in qs:
+                qs.append(q)
+    return qs
+
+
+def _menu_level(doc: dict, menus: list[str]) -> int:
+    """2: 가게 이름·카카오 분류가 메뉴와 맞음(예: 두부전문점), 1: 카카오 메뉴 검색으로만 찾음, 0: '맛집' 검색으로 찾음."""
+    if not menus:
+        return 0
+    name = re.sub(r"\s+", "", doc.get("place_name") or "")
+    leaf = (doc.get("category_name") or "").split(" > ")[-1].replace("전문점", "")
+    tokens = [t.strip() for t in leaf.split(",") if len(t.strip()) >= 2]
+    for m in menus:
+        core = _menu_core(m)
+        if core in name or m in name or any(t in m for t in tokens):
+            return 2
+    return 1 if doc.get("_q") in _menu_queries(menus) else 0
 
 
 def _query_for(space_type: str, purposes: list[str]) -> str:
@@ -368,6 +418,9 @@ def _plan_queries(space_type: str, purposes: list[str], free_only: bool) -> tupl
     if not free_only:
         if space_type == "놀거리":
             return list(PLAY_QUERIES), None
+        menus = _menu_terms(space_type, purposes)
+        if menus:   # 메뉴로 먼저 찾고, '맛집'은 메뉴 가게가 모자랄 때를 위한 예비 검색
+            return _menu_queries(menus) + [TYPE_TO_QUERY["식사"]], None
         return [_query_for(space_type, purposes)], None
     if space_type in FREE_FRIENDLY:
         return [TYPE_TO_QUERY[space_type]], None
@@ -389,6 +442,8 @@ def _stayable(doc: dict, wants_kids: bool = False) -> bool:
     if any(w in category or w in name for w in NON_STAY_WORDS):
         return False
     q = doc.get("_q", "")
+    if doc.get("_menu"):
+        q = TYPE_TO_QUERY["식사"]   # 메뉴 검색 결과도 음식점만, 카페·디저트 가게는 제외
     if any(w in category for w in CATEGORY_EXCLUDE.get(q, ())):
         return False
     if "도서관" in category and any(w in name for w in RESTRICTED_LIBRARY_WORDS + APARTMENT_WORDS):
@@ -615,7 +670,8 @@ def _confidence(c: dict, has_request: bool) -> str:
 
 
 def _rank_key(c: dict, sort: str, prefer_indoor: bool):
-    eligible = 0 if c["eligible"] else 1
+    # 메뉴 요청이면 조건 충족 다음으로 메뉴 가게(이름·분류 일치 → 메뉴 검색 → 그 외)를 먼저 둔다
+    eligible = (0 if c["eligible"] else 1, -c.get("menu_level", 0))
     # 계절 운영 의심 공간과 늦은 시간에 닫았을 가능성이 큰 공간은 같은 조건에서 뒤로
     seasonal = (1 if c.get("seasonal_caution") else 0) + (1 if c.get("hours_check") else 0)
     if sort == "거리":
@@ -689,17 +745,29 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
 
         wants_kids = any(k in str(w) for w in (moods + purposes) for k in KID_WORDS)
 
+        menus = [] if free_only else _menu_terms(space_type, purposes or [])
+        menu_qs = set(_menu_queries(menus))
+
         def usable(found: list[dict]) -> tuple[list[dict], int]:
             # 기준 장소 자기 자신과 무인·비체류 시설, 다른 종류, 같은 장소의 부속 시설은 후보에서 뺀다
+            for d in found:
+                d["_menu"] = d.get("_q") in menu_qs
             others = [d for d in found if d.get("id") not in anchor_ids]
             kept = [d for d in others if not _unstaffed(d) and _stayable(d, wants_kids)
                     and (wants_kids or not any(w in (d.get("place_name") or "") for w in KID_PLACE_WORDS))]
             kept = _dedupe_same_place(kept)
+            if menus:   # 메뉴 가게(전문점 → 메뉴 검색)를 먼저, 같은 수준에서는 가까운 순. 후보 수를 자르기 전에 정렬한다
+                kept.sort(key=lambda d: (-_menu_level(d, menus), int(d.get("distance") or 0)))
             return kept, len(others) - len(kept)
+
+        def too_few(docs: list[dict]) -> bool:
+            # 메뉴 요청이면 메뉴 가게 수로 판단한다 ('맛집' 예비 검색 결과만 많아도 반경을 넓혀 메뉴 가게를 더 찾는다)
+            n = sum(1 for d in docs if _menu_level(d, menus) > 0) if menus else len(docs)
+            return n < MIN_CANDIDATES
 
         radius_used = radius
         docs, excluded = usable(await _nearby(client, queries, base, radius))
-        if len(docs) < MIN_CANDIDATES and radius < MAX_RADIUS:  # 쓸 만한 곳이 적으면 한 번만 넓혀 본다
+        if too_few(docs) and radius < MAX_RADIUS:  # 쓸 만한 곳이 적으면 한 번만 넓혀 본다
             radius_used = min(radius * 2, MAX_RADIUS)
             docs, excluded = usable(await _nearby(client, queries, base, radius_used))
         docs = docs[:pool_size]
@@ -753,6 +821,10 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         c["hours_check"] = _late_closed(d.get("category_name") or "", now) or (
             d.get("_q") in SHOP_ALL_QUERIES and _is_late(now))   # 매장은 밤늦게 닫았을 가능성이 크다
         c["eligible"] = c["enough_time"] and (not free_only or c["cost_hint"] in FREE_HINTS)
+        if menus:
+            level = _menu_level(d, menus)
+            c["menu_level"] = level
+            c["menu_match"] = {2: "가게 이름·분류", 1: "카카오 메뉴 검색", 0: None}[level]
         c["confidence"] = _confidence(c, bool(request_words))
         c["headline"] = None if request_words else _headline(c.get("evidence_counts"), free_only,
                                                                   d.get("category_name") or "")
@@ -767,7 +839,14 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     for i, c in enumerate(candidates, 1):
         c["rank"] = i
     nearest = min(candidates, key=lambda c: c["distance_m"])
-    shown = candidates[:4]   # 에이전트가 받는 결과가 잘리지 않도록 상위 4곳만 보낸다
+    shown = candidates[:4]
+    if menus:
+        rec = [c for c in shown if c["eligible"]][:3]
+        # 사용자 입력은 결과에 되돌려 주지 않는다 (메뉴 이름 대신 '요청한 메뉴'라고 쓴다)
+        if rec and not any(c.get("menu_level") for c in rec):
+            notes.append("요청한 메뉴로 찾은 가게가 근처에 없어, 메뉴와 관계없이 가까운 식당을 보여 드립니다.")
+        elif any(not c.get("menu_level") for c in rec):
+            notes.append("요청한 메뉴로 찾은 가게가 적어, 메뉴가 확인되지 않은 식당도 함께 보여 드립니다.")   # 에이전트가 받는 결과가 잘리지 않도록 상위 4곳만 보낸다
     anchor_out = {"name": _safe_label(base.get("place_name", ""), 60)}
     # 같은 이름이 여러 지역에 있을 수 있으므로(예: '중앙도서관') 찾은 기준 장소의 시·도와 시·군·구를 함께 준다
     area = " ".join((first.get("address_name") or first.get("road_address_name") or "").split()[:2])
@@ -786,11 +865,12 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         "anchor": anchor_out,
         "season": _season(now),
         "time_cautions": _time_cautions(now, [c["category"] for c in shown]),
-        "search": {"queries": queries, "radius_m": radius_used, "sort": sort, "free_only": free_only,
+        "menu_requested": bool(menus),
+        "search": {"queries": ["(요청 메뉴)" if q in menu_qs else q for q in queries], "radius_m": radius_used, "sort": sort, "free_only": free_only,
                    "remaining_min": minutes, "walk_basis": "직선거리×1.3 보정, 분당 67m"
                    + (f", 돌아갈 시각 여유 {RETURN_BUFFER_MIN}분" if target is not None else ""),
                    "excluded_unstaffed": excluded},
-        "ranking": {"취향": "조건 충족 → 신뢰도 → (겨울) 실내 → 요청 단어 후기 수 → 장소명 후기 수 → 거리",
+        "ranking": ("메뉴 요청: 조건 충족 → 메뉴 가게(이름·분류 일치 → 메뉴 검색) → 아래 기준. " if menus else "") + {"취향": "조건 충족 → 신뢰도 → (겨울) 실내 → 요청 단어 후기 수 → 장소명 후기 수 → 거리",
                     "거리": "조건 충족 → 거리", "인기": "조건 충족 → 근거 있음 → 최근 2년 장소명 후기 수 → 거리"}[sort] + " (계절 운영 의심·늦은 시간 운영 확인 필요 공간은 같은 조건에서 뒤로)",
         "recommended": [c["name"] for c in shown if c["eligible"]][:3],
         "note": " ".join(notes) or None,
@@ -805,7 +885,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
 )
 async def find_spaces(
     anchor: Annotated[str, Field(description="기준 장소의 정식 명칭. 예: 국립현대미술관 서울관")],
-    space_type: Annotated[str, Field(description="공간 종류: 카페, 서점, 갤러리, 공원, 도서관, 미술관, 박물관, 식사, 스터디카페, 놀거리(보드게임카페·PC방·만화카페), 소품샵(소품샵·편집숍·그릇·생활소품 등 사지 않고 구경할 수 있는 매장), 기타")] = "카페",
+    space_type: Annotated[str, Field(description="공간 종류: 카페, 서점, 갤러리, 공원, 도서관, 미술관, 박물관, 식사(purposes에 메뉴를 넣으면 그 메뉴로 찾음), 스터디카페, 놀거리(보드게임카페·PC방·만화카페), 소품샵(소품샵·편집숍·그릇·생활소품 등 사지 않고 구경할 수 있는 매장), 기타")] = "카페",
     minutes: Annotated[int | str | None, Field(description="남는 시간(분). 0~600")] = None,
     moods: Annotated[list[str] | str | None, Field(description="원하는 분위기 단어 목록. 예: 조용한, 창가")] = None,
     purposes: Annotated[list[str] | str | None, Field(description="원하는 메뉴나 목적 목록. 예: 말차, 책 읽기")] = None,

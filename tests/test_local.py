@@ -61,6 +61,25 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
                         {"id": "87", "place_name": "삼청그릇도매", "distance": "380", "category_name": "가정,생활 > 생활용품점 > 주방용품",
                          "address_name": "서울 종로구 삼청동 7", "place_url": "http://place.map.kakao.com/87"}]}
         return httpx.Response(200, json={"documents": shop[q]})
+    if request.url.path.endswith("keyword.json") and q == "맛집":
+        return httpx.Response(200, json={"documents": [
+            {"id": "94", "place_name": "소격 국밥", "distance": "200", "category_name": "음식점 > 한식 > 국밥",
+             "address_name": "서울 종로구 소격동 94", "place_url": "http://place.map.kakao.com/94"},
+            {"id": "2", "place_name": "카페 어니언 안국점", "distance": "540", "category_name": "음식점 > 카페",
+             "address_name": "서울 종로구 계동 146-1", "place_url": "http://place.map.kakao.com/2"}]})
+    if request.url.path.endswith("keyword.json") and q in ("순두부", "순두부찌개", "짬뽕"):
+        # 12/11 카카오맵 확인 형태: '순두부'는 두부전문점, '순두부찌개'는 메뉴에 있는 다른 식당까지 섞임
+        radius = int(request.url.params.get("radius", "0"))
+        menu = {"순두부": [{"id": "91", "place_name": "두부이야기 소격점", "distance": "1000", "category_name": "음식점 > 한식 > 두부전문점",
+                          "address_name": "서울 종로구 소격동 91", "place_url": "http://place.map.kakao.com/91"},
+                         {"id": "95", "place_name": "순두부젤라또", "distance": "150", "category_name": "음식점 > 간식 > 아이스크림",
+                          "address_name": "서울 종로구 소격동 95", "place_url": "http://place.map.kakao.com/95"}],
+                "순두부찌개": [{"id": "92", "place_name": "돈마을 소격", "distance": "300", "category_name": "음식점 > 한식 > 육류,고기 > 갈비",
+                              "address_name": "서울 종로구 소격동 92", "place_url": "http://place.map.kakao.com/92"},
+                             {"id": "93", "place_name": "북촌 순두부집", "distance": "1100", "category_name": "음식점 > 한식",
+                              "address_name": "서울 종로구 소격동 93", "place_url": "http://place.map.kakao.com/93"}],
+                "짬뽕": []}
+        return httpx.Response(200, json={"documents": [d for d in menu[q] if int(d["distance"]) <= radius]})
     if request.url.path.endswith("keyword.json") and q in ("보드게임카페", "PC방", "만화카페"):
         play = {"보드게임카페": [{"id": "71", "place_name": "레드버튼 안국점", "distance": "200", "category_name": "음식점 > 카페 > 테마카페 > 보드카페",
                                  "address_name": "서울 종로구 안국동 1", "place_url": "http://place.map.kakao.com/71"}],
@@ -244,6 +263,9 @@ async def main():
             again = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "minutes": 60,
                                 "moods": ["조용한"], "purposes": ["말차"], "sort": "취향"})
             play = await call({"anchor": "국립현대미술관 서울관", "space_type": "놀거리", "minutes": 60})
+            menu = await call({"anchor": "국립현대미술관 서울관", "space_type": "식사", "minutes": 60, "purposes": ["순두부찌개"]})
+            menu_none = await call({"anchor": "국립현대미술관 서울관", "space_type": "식사", "minutes": 60, "purposes": ["짬뽕"]})
+            menu_generic = await call({"anchor": "국립현대미술관 서울관", "space_type": "식사", "minutes": 60, "purposes": ["점심"]})
             shop = await call({"anchor": "국립현대미술관 서울관", "space_type": "소품샵", "minutes": 60, "purposes": ["식기"]})
             shop_free = await call({"anchor": "국립현대미술관 서울관", "space_type": "소품샵", "minutes": 60, "free_only": True})
             mid = await call({"anchor": "국립현대미술관 서울관", "anchor2": "북촌한옥마을", "space_type": "카페", "minutes": 60})
@@ -293,6 +315,14 @@ async def main():
                 "일반 카페 요청에서 보드게임카페 제외": "레드버튼 보드게임카페" not in json.dumps(data, ensure_ascii=False),
                 "놀거리: 보드게임카페·PC방·만화카페 함께 검색": sorted(c["name"] for c in play["candidates"]) == sorted(["레드버튼 안국점", "아이센스 PC방", "놀숲 안국점"]),
                 "놀거리: 비용 단서는 시간 요금": all(c["cost_hint"] == "이용 시 비용(시간 요금)" for c in play["candidates"]),
+                "메뉴: '순두부'·'순두부찌개'로 먼저 찾고 '맛집'은 예비 검색": menu["search"]["queries"] == ["(요청 메뉴)", "(요청 메뉴)", "맛집"],
+                "메뉴: 반경을 넓혀서라도 메뉴 가게를 찾음": menu["search"]["radius_m"] > 700,
+                "메뉴: 전문점(두부전문점)·이름 일치가 1·2위": [c["name"] for c in menu["candidates"][:2]] == ["두부이야기 소격점", "북촌 순두부집"],
+                "메뉴: 메뉴 검색으로만 찾은 갈비집은 그다음, 메뉴 없는 식당보다 앞": [c["name"] for c in menu["candidates"][2:4]] == ["돈마을 소격", "소격 국밥"] and menu["candidates"][2]["menu_match"] == "카카오 메뉴 검색" and menu["candidates"][3]["menu_match"] is None,
+                "메뉴: 메뉴 검색이어도 아이스크림 가게는 제외": not any(c["name"] == "순두부젤라또" for c in menu["candidates"]),
+                "메뉴: 메뉴 단어를 결과에 되돌려 주지 않음": "순두부찌개" not in json.dumps(menu, ensure_ascii=False).replace("북촌 순두부집", ""),
+                "메뉴: 메뉴 가게가 없으면 그렇다고 안내": menu_none["menu_requested"] is True and "요청한 메뉴로 찾은 가게가 근처에 없어" in (menu_none["note"] or ""),
+                "메뉴: '점심'처럼 메뉴가 아닌 말은 기존처럼 '맛집'만": menu_generic["search"]["queries"] == ["맛집"] and menu_generic["menu_requested"] is False,
                 "소품샵: 식기 요청이면 소품샵+그릇 검색": shop["search"]["queries"] == ["소품샵", "그릇"],
                 "소품샵: 인테리어장식·도자기 매장만, 같은 곳은 한 번만": sorted(c["name"] for c in shop["candidates"]) == sorted(["오브젝트 삼청", "다올상점 삼청점", "지은그릇"]),
                 "소품샵: 카페·국숫집·광고/시공 업체·도매점 제외": not any(c["name"] in ("소품카페 모모", "삼청한그릇", "현대광고인테리어", "삼청그릇도매") for c in shop["candidates"]),
