@@ -82,9 +82,25 @@ REVIEW_YEARS = 2             # 최근 2년 이내 글만 근거로 인정
 AD_WORDS = ("협찬", "체험단", "제공받아", "제공 받아", "원고료", "소정의", "지원받아", "지원 받아")
 TEA_WORDS = ("차", "티", "녹차", "홍차", "말차", "전통차")
 TYPE_TO_QUERY = {"카페": "카페", "서점": "서점", "갤러리": "갤러리", "공원": "공원", "식사": "맛집",
-                 "도서관": "도서관", "미술관": "미술관", "박물관": "박물관", "스터디카페": "스터디카페"}
+                 "도서관": "도서관", "미술관": "미술관", "박물관": "박물관", "스터디카페": "스터디카페",
+                 "소품샵": "소품샵"}
 # 시간 때울 놀거리: 한꺼번에 찾는다
 PLAY_QUERIES = ["보드게임카페", "PC방", "만화카페"]
+# 사지 않고 구경해도 되는 곳(소품샵). 12/11 카카오맵 확인: 소품샵은 '인테리어장식판매'로 분류되고,
+# '편집샵' 검색은 옷·안경·패션잡화만 나와서 쓰지 않는다. 식기·그릇을 찾으면 '그릇' 검색(주방용품·도자기)을 더한다.
+SHOP_QUERIES = ["소품샵"]
+TABLEWARE_QUERY = "그릇"
+TABLEWARE_WORDS = ("식기", "그릇", "접시", "도자기", "찻잔", "머그", "컵", "테이블웨어")
+SHOP_ALL_QUERIES = SHOP_QUERIES + [TABLEWARE_QUERY]
+CATEGORY_OK["소품샵"] = ("인테리어장식", "생활용품", "소품", "공예", "문구", "선물", "기념품", "주방용품", "도자기")
+CATEGORY_OK[TABLEWARE_QUERY] = ("주방용품", "도자기", "인테리어장식", "공예")
+NAME_CHECK_QUERIES.update(SHOP_ALL_QUERIES)
+# 구경 목적과 거리가 먼 곳: 음식점(그릇 이름의 국숫집 등)·카페, 옷·안경·화장품, 마트, 도매 상가, 주방가구
+SHOP_EXCLUDE_WORDS = ("음식점", "카페", "의류", "패션", "신발", "화장품", "안경", "약국",
+                      "대형마트", "편의점", "슈퍼마켓", "상가", "아케이드", "싱크대", "주방가구")
+CATEGORY_EXCLUDE["소품샵"] = CATEGORY_EXCLUDE[TABLEWARE_QUERY] = SHOP_EXCLUDE_WORDS
+# '인테리어장식판매'에 섞이는 시공·광고·도배 업체와 도매점 (12/11 이촌역 검색: 현대인테리어, 현대광고인테리어, ○○지물)
+SHOP_NAME_EXCLUDE = re.compile(r"광고|시공|도배|지물|도매|필름|커튼|블라인드|인테리어(\s|$|\))")
 # 돈 없이 머물 수 있는 공간: 종류를 정하지 않았으면 이 네 가지를 한꺼번에 찾는다
 FREE_QUERIES = ["도서관", "공원", "미술관", "박물관"]
 FREE_FRIENDLY = {"공원", "도서관", "갤러리", "미술관", "박물관", "서점"}
@@ -346,6 +362,9 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
 
 
 def _plan_queries(space_type: str, purposes: list[str], free_only: bool) -> tuple[list[str], str | None]:
+    if space_type == "소품샵":
+        wants_tableware = any(w in p for p in purposes for w in TABLEWARE_WORDS)
+        return list(SHOP_QUERIES) + ([TABLEWARE_QUERY] if wants_tableware else []), None
     if not free_only:
         if space_type == "놀거리":
             return list(PLAY_QUERIES), None
@@ -382,6 +401,8 @@ def _stayable(doc: dict, wants_kids: bool = False) -> bool:
             return False
         if not wants_kids and ("키즈" in category or "키즈" in name):
             return False
+    if q in SHOP_ALL_QUERIES and SHOP_NAME_EXCLUDE.search(name):
+        return False
     allowed = CATEGORY_OK.get(q)
     if allowed is None:
         return True
@@ -717,7 +738,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
             "stay_min": stay,
             # 머물 시간 기준: 보통 15분, 남는 시간이 짧으면 그 절반(최소 10분)까지 허용
             "enough_time": (stay is None) or (stay >= min(15, max(10, (minutes or 0) // 2))),
-            "cost_hint": _cost_hint(d.get("category_name") or "", cost, d.get("place_name") or ""),
+            "cost_hint": ("구경은 무료(구매 시 비용)" if d.get("_q") in SHOP_ALL_QUERIES
+                          else _cost_hint(d.get("category_name") or "", cost, d.get("place_name") or "")),
             "place_url": _kakao_url(d.get("place_url", "")),
             "route_url": _walk_route_url(first, d),
             "phone": _safe_phone(d.get("phone", "")),
@@ -728,7 +750,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         if target is not None:
             back = walk_from[1] if walk_from else walk   # 두 장소 사이면 두 번째 장소로, 아니면 기준 장소로 돌아간다
             c["depart_at"] = _floor5(target - timedelta(minutes=back + RETURN_BUFFER_MIN))
-        c["hours_check"] = _late_closed(d.get("category_name") or "", now)
+        c["hours_check"] = _late_closed(d.get("category_name") or "", now) or (
+            d.get("_q") in SHOP_ALL_QUERIES and _is_late(now))   # 매장은 밤늦게 닫았을 가능성이 크다
         c["eligible"] = c["enough_time"] and (not free_only or c["cost_hint"] in FREE_HINTS)
         c["confidence"] = _confidence(c, bool(request_words))
         c["headline"] = None if request_words else _headline(c.get("evidence_counts"), free_only,
@@ -782,7 +805,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
 )
 async def find_spaces(
     anchor: Annotated[str, Field(description="기준 장소의 정식 명칭. 예: 국립현대미술관 서울관")],
-    space_type: Annotated[str, Field(description="공간 종류: 카페, 서점, 갤러리, 공원, 도서관, 미술관, 박물관, 식사, 스터디카페, 놀거리(보드게임카페·PC방·만화카페), 기타")] = "카페",
+    space_type: Annotated[str, Field(description="공간 종류: 카페, 서점, 갤러리, 공원, 도서관, 미술관, 박물관, 식사, 스터디카페, 놀거리(보드게임카페·PC방·만화카페), 소품샵(소품샵·편집숍·그릇·생활소품 등 사지 않고 구경할 수 있는 매장), 기타")] = "카페",
     minutes: Annotated[int | str | None, Field(description="남는 시간(분). 0~600")] = None,
     moods: Annotated[list[str] | str | None, Field(description="원하는 분위기 단어 목록. 예: 조용한, 창가")] = None,
     purposes: Annotated[list[str] | str | None, Field(description="원하는 메뉴나 목적 목록. 예: 말차, 책 읽기")] = None,

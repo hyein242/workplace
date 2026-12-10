@@ -42,6 +42,25 @@ async def fake_kakao(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"documents": [{
                 "id": "91", "place_name": "부산역", "x": "129.04", "y": "35.115", "address_name": "부산 동구"}]})
         return httpx.Response(200, json={"documents": []})
+    if request.url.path.endswith("keyword.json") and q in ("소품샵", "그릇"):
+        # 12/11 카카오맵에서 확인한 실제 분류 형태를 흉내 냄
+        shop = {"소품샵": [{"id": "81", "place_name": "오브젝트 삼청", "distance": "180", "category_name": "가정,생활 > 인테리어 > 인테리어장식판매",
+                           "address_name": "서울 종로구 삼청동 1", "place_url": "http://place.map.kakao.com/81"},
+                          {"id": "82", "place_name": "소품카페 모모", "distance": "220", "category_name": "음식점 > 카페",
+                           "address_name": "서울 종로구 삼청동 2", "place_url": "http://place.map.kakao.com/82"},
+                          {"id": "83", "place_name": "현대광고인테리어", "distance": "230", "category_name": "가정,생활 > 인테리어 > 인테리어장식판매",
+                           "address_name": "서울 종로구 삼청동 3", "place_url": "http://place.map.kakao.com/83"},
+                          {"id": "84", "place_name": "다올상점 삼청점", "distance": "300", "category_name": "가정,생활 > 인테리어 > 인테리어장식판매",
+                           "address_name": "서울 종로구 삼청동 4", "place_url": "http://place.map.kakao.com/84"}],
+                "그릇": [{"id": "81", "place_name": "오브젝트 삼청", "distance": "180", "category_name": "가정,생활 > 인테리어 > 인테리어장식판매",
+                         "address_name": "서울 종로구 삼청동 1", "place_url": "http://place.map.kakao.com/81"},
+                        {"id": "85", "place_name": "삼청한그릇", "distance": "250", "category_name": "음식점 > 한식 > 국수",
+                         "address_name": "서울 종로구 삼청동 5", "place_url": "http://place.map.kakao.com/85"},
+                        {"id": "86", "place_name": "지은그릇", "distance": "350", "category_name": "가정,생활 > 생활용품점 > 도자기",
+                         "address_name": "서울 종로구 삼청동 6", "place_url": "http://place.map.kakao.com/86"},
+                        {"id": "87", "place_name": "삼청그릇도매", "distance": "380", "category_name": "가정,생활 > 생활용품점 > 주방용품",
+                         "address_name": "서울 종로구 삼청동 7", "place_url": "http://place.map.kakao.com/87"}]}
+        return httpx.Response(200, json={"documents": shop[q]})
     if request.url.path.endswith("keyword.json") and q in ("보드게임카페", "PC방", "만화카페"):
         play = {"보드게임카페": [{"id": "71", "place_name": "레드버튼 안국점", "distance": "200", "category_name": "음식점 > 카페 > 테마카페 > 보드카페",
                                  "address_name": "서울 종로구 안국동 1", "place_url": "http://place.map.kakao.com/71"}],
@@ -225,6 +244,8 @@ async def main():
             again = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "minutes": 60,
                                 "moods": ["조용한"], "purposes": ["말차"], "sort": "취향"})
             play = await call({"anchor": "국립현대미술관 서울관", "space_type": "놀거리", "minutes": 60})
+            shop = await call({"anchor": "국립현대미술관 서울관", "space_type": "소품샵", "minutes": 60, "purposes": ["식기"]})
+            shop_free = await call({"anchor": "국립현대미술관 서울관", "space_type": "소품샵", "minutes": 60, "free_only": True})
             mid = await call({"anchor": "국립현대미술관 서울관", "anchor2": "북촌한옥마을", "space_type": "카페", "minutes": 60})
             far = await call({"anchor": "국립현대미술관 서울관", "anchor2": "부산역", "space_type": "카페", "minutes": 60})
             from datetime import datetime as _dt
@@ -272,6 +293,11 @@ async def main():
                 "일반 카페 요청에서 보드게임카페 제외": "레드버튼 보드게임카페" not in json.dumps(data, ensure_ascii=False),
                 "놀거리: 보드게임카페·PC방·만화카페 함께 검색": sorted(c["name"] for c in play["candidates"]) == sorted(["레드버튼 안국점", "아이센스 PC방", "놀숲 안국점"]),
                 "놀거리: 비용 단서는 시간 요금": all(c["cost_hint"] == "이용 시 비용(시간 요금)" for c in play["candidates"]),
+                "소품샵: 식기 요청이면 소품샵+그릇 검색": shop["search"]["queries"] == ["소품샵", "그릇"],
+                "소품샵: 인테리어장식·도자기 매장만, 같은 곳은 한 번만": sorted(c["name"] for c in shop["candidates"]) == sorted(["오브젝트 삼청", "다올상점 삼청점", "지은그릇"]),
+                "소품샵: 카페·국숫집·광고/시공 업체·도매점 제외": not any(c["name"] in ("소품카페 모모", "삼청한그릇", "현대광고인테리어", "삼청그릇도매") for c in shop["candidates"]),
+                "소품샵: 비용 단서는 '구경은 무료(구매 시 비용)'": all(c["cost_hint"] == "구경은 무료(구매 시 비용)" for c in shop["candidates"]),
+                "소품샵 + 무료 요청: 도서관 등으로 바꾸지 않고 소품샵만 찾음": shop_free["search"]["queries"] == ["소품샵"] and len(shop_free["recommended"]) > 0,
                 "순위: 조건 충족(eligible)한 곳이 먼저": [c["eligible"] for c in data["candidates"]] == sorted([c["eligible"] for c in data["candidates"]], reverse=True),
                 "순위: recommended는 조건 충족 상위 3곳": data["recommended"] == [c["name"] for c in data["candidates"] if c["eligible"]][:3],
                 "순위: 같은 입력이면 같은 순서(재현성)": [c["name"] for c in again["candidates"]] == [c["name"] for c in data["candidates"]],
