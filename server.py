@@ -69,6 +69,10 @@ CATEGORY_EXCLUDE = {"맛집": ("카페", "디저트", "제과", "베이커리", 
                     "갤러리": ("음식점",), "미술관": ("음식점",), "박물관": ("음식점",)}
 # 학교 도서관은 보통 외부인 이용이 제한된다
 RESTRICTED_LIBRARY_WORDS = ("학교",)
+# 정부 부처·연구기관·단체 안의 자료실 (12/11 8차: '성평등가족부 자료실'이 광화문 도서관 요청에 추천됨.
+# 정부서울청사 안이라 신분증·출입 절차가 필요하고 평일 낮에만 열람 가능 → 틈새 시간에 머물 곳으로 부적합).
+# 카카오 분류는 일반 '도서관'이라 이름 끝과 주소로 판단한다. 미술관·박물관 자료실(서울시립미술관 자료실 등)은 남긴다.
+ORG_LIBRARY_RE = re.compile(r"(부|처|청|위원회|연구원|연구소|공단|공사|재단|협회|회의소|진흥원)\s*(자료실|도서실|정보실)$")
 # 입주민만 쓰는 경우가 많은 아파트 단지 안 작은도서관 (12/10 측정: 'e편한세상○○아파트작은도서관')
 APARTMENT_WORDS = ("아파트", "주공", "단지")
 KID_WORDS = ("아이", "아기", "어린이", "키즈", "유아")
@@ -534,6 +538,9 @@ def _stayable(doc: dict, wants_kids: bool = False) -> bool:
     if any(w in category for w in CATEGORY_EXCLUDE.get(q, ())):
         return False
     if "도서관" in category and any(w in name for w in RESTRICTED_LIBRARY_WORDS + APARTMENT_WORDS):
+        return False
+    if "도서관" in category and (ORG_LIBRARY_RE.search(name.strip())
+                                 or "청사" in (doc.get("address_name") or "") + (doc.get("road_address_name") or "")):
         return False
     # 어린이 도서관은 아이 동반 요청일 때만 (12/10 측정: 어른의 공부·독서 요청에 어린이도서관이 섞임)
     if "도서관" in category and not wants_kids and any(w in name or w in category for w in ("어린이", "키즈")):

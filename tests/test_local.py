@@ -334,6 +334,7 @@ async def main():
                 "메뉴: 전문점(두부전문점)·이름 일치가 1·2위": [c["name"] for c in menu["candidates"][:2]] == ["두부이야기 소격점", "북촌 순두부집"],
                 "메뉴: 메뉴 검색으로만 찾은 갈비집은 그다음, 메뉴 없는 식당보다 앞": [c["name"] for c in menu["candidates"][2:4]] == ["돈마을 소격", "소격 국밥"] and menu["candidates"][2]["menu_match"] == "카카오 메뉴 검색" and menu["candidates"][3]["menu_match"] is None,
                 "메뉴: '찌개,전골' 분류는 전문점 근거가 아님(메뉴 검색 수준)": server._menu_level({"place_name": "쌈박한찌개", "category_name": "음식점 > 한식 > 찌개,전골", "_q": "순두부찌개"}, ["순두부찌개"]) == 1,
+                "부처·연구기관 자료실 제외, 미술관·박물관 자료실은 유지": not server._stayable({"place_name": "성평등가족부 자료실", "category_name": "문화,예술 > 도서관", "address_name": "서울 종로구 세종로 1", "_q": "도서관"}) and not server._stayable({"place_name": "육아정책연구소 자료실", "category_name": "문화,예술 > 도서관", "_q": "도서관"}) and server._stayable({"place_name": "서울시립미술관 자료실", "category_name": "문화,예술 > 도서관 > 국공립도서관", "_q": "도서관"}) and server._stayable({"place_name": "서울공예박물관 공예도서실", "category_name": "문화,예술 > 도서관", "_q": "도서관"}),
                 "요청 단어: '베이커리'는 후기의 '빵'도 셈": "빵" in server._expand_request("베이커리"),
                 "메뉴: 메뉴 검색이어도 아이스크림 가게는 제외": not any(c["name"] == "순두부젤라또" for c in menu["candidates"]),
                 "메뉴: 메뉴 단어를 결과에 되돌려 주지 않음": "순두부찌개" not in json.dumps(menu, ensure_ascii=False).replace("북촌 순두부집", ""),
