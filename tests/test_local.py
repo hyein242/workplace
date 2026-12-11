@@ -333,6 +333,8 @@ async def main():
                 "메뉴: 반경을 넓혀서라도 메뉴 가게를 찾음": menu["search"]["radius_m"] > 700,
                 "메뉴: 전문점(두부전문점)·이름 일치가 1·2위": [c["name"] for c in menu["candidates"][:2]] == ["두부이야기 소격점", "북촌 순두부집"],
                 "메뉴: 메뉴 검색으로만 찾은 갈비집은 그다음, 메뉴 없는 식당보다 앞": [c["name"] for c in menu["candidates"][2:4]] == ["돈마을 소격", "소격 국밥"] and menu["candidates"][2]["menu_match"] == "카카오 메뉴 검색" and menu["candidates"][3]["menu_match"] is None,
+                "메뉴: '찌개,전골' 분류는 전문점 근거가 아님(메뉴 검색 수준)": server._menu_level({"place_name": "쌈박한찌개", "category_name": "음식점 > 한식 > 찌개,전골", "_q": "순두부찌개"}, ["순두부찌개"]) == 1,
+                "요청 단어: '베이커리'는 후기의 '빵'도 셈": "빵" in server._expand_request("베이커리"),
                 "메뉴: 메뉴 검색이어도 아이스크림 가게는 제외": not any(c["name"] == "순두부젤라또" for c in menu["candidates"]),
                 "메뉴: 메뉴 단어를 결과에 되돌려 주지 않음": "순두부찌개" not in json.dumps(menu, ensure_ascii=False).replace("북촌 순두부집", ""),
                 "메뉴: 메뉴 가게가 없으면 그렇다고 안내": menu_none["menu_requested"] is True and "요청한 메뉴로 찾은 가게가 근처에 없어" in (menu_none["note"] or ""),

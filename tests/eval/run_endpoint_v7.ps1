@@ -1,4 +1,4 @@
-﻿# 틈플 운영 엔드포인트로 cases_v7.json의 34개 질문을 보내고 결과를 results_endpoint_v7.jsonl에 저장한다.
+﻿# 틈플 운영 엔드포인트로 cases_v7.json의 37개 질문을 보내고 결과를 results_endpoint_v7.jsonl에 저장한다.
 # 사용법: 이 파일과 cases_v7.json을 같은 폴더에 두고, PowerShell에서 그 폴더로 이동한 뒤
 #   powershell -ExecutionPolicy Bypass -File .\run_endpoint.ps1
 # API 키는 입력할 때 화면에 보이지 않고, 파일에도 저장되지 않는다.

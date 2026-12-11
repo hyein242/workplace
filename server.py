@@ -87,6 +87,8 @@ TEA_WORDS = ("차", "티", "녹차", "홍차", "말차", "전통차")
 MENU_GENERIC_WORDS = {"식사", "밥", "맛집", "점심", "저녁", "아침", "혼밥", "한끼", "끼니", "식당", "외식",
                       "데이트", "회식", "모임", "가성비", "배고파", "밥집", "한식", "양식", "중식", "일식"}
 MENU_SUFFIXES = ("찌개", "전골", "정식")
+# 같은 말로 볼 단어 (12/11: '베이커리' 요청에 후기의 '빵' 언급이 0건으로 잡히던 문제)
+WORD_SYNONYMS = {"베이커리": ("빵",), "빵": ("베이커리",), "빵집": ("빵", "베이커리"), "돈까스": ("돈가스",), "돈가스": ("돈까스",)}
 MAX_MENU_TERMS = 2
 # '체인점 제외'·'개인 카페' 요청 (12/11 추가). 에이전트가 3곳을 받은 뒤 체인점을 빼서 1곳만 남던 문제 → 서버가 후보 단계에서 뺀다.
 # 판단: ① 대표 프랜차이즈 이름 ② 카카오 분류 맨 끝이 브랜드명이고 가게 이름에 그 브랜드가 들어감(예: 커피전문점 > 스타벅스)
@@ -250,10 +252,11 @@ def _menu_level(doc: dict, menus: list[str]) -> int:
         return 0
     name = re.sub(r"\s+", "", doc.get("place_name") or "")
     leaf = (doc.get("category_name") or "").split(" > ")[-1].replace("전문점", "")
-    tokens = [t.strip() for t in leaf.split(",") if len(t.strip()) >= 2]
+    # '찌개,전골' 같은 분류는 메뉴 일반명이라 전문점 근거로 보지 않는다 (12/11: 찌개집이 순두부 전문점으로 잡힘)
+    tokens = [t.strip() for t in leaf.split(",") if len(t.strip()) >= 2 and t.strip() not in MENU_SUFFIXES]
     for m in menus:
         core = _menu_core(m)
-        if core in name or m in name or any(t in m for t in tokens):
+        if core in name or m in name or any(t in core for t in tokens):
             return 2
     return 1 if doc.get("_q") in _menu_queries(menus) else 0
 
@@ -668,6 +671,9 @@ EXPANDABLE_LABELS = ("조용함", "창가·전망", "넓은 공간", "편한 좌
 def _expand_request(word: str) -> list[str]:
     """요청 단어 → 검색 조각 목록. '조용한' → '조용', 그리고 같은 뜻의 사전 표현을 덧붙인다."""
     group = [word, word[:-1] if len(word) >= 3 else word]
+    for w in WORD_SYNONYMS.get(word.replace(" ", ""), ()):   # 메뉴 단어는 넓히지 않되, 같은 말인 경우만 더한다
+        if w not in group:
+            group.append(w)
     for label in EXPANDABLE_LABELS:
         keys = EVIDENCE_VOCAB[label]
         if any(k in word or (len(word) >= 2 and word[:2] in k) for k in keys):
