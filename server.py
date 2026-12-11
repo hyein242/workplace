@@ -360,15 +360,13 @@ def _cost_hint(category_full: str, flags: dict, name: str = "") -> str:
         return "이용 시 비용(음료·식사)"
     if any(k in category_full for k in ("도서관", "공원", "산책로", "광장", "쉼터")):
         return "대체로 무료(공공 공간)"
-    # 카페·음식점은 후기에 주변 전시 입장료 이야기가 섞여도 '음료·식사 비용'이 우선
-    if any(k in category_full for k in ("카페", "음식점", "술집", "제과", "베이커리")):
-        return "이용 시 비용(음료·식사)"
+    # 서점은 후기에 주변 전시·공연 입장료 이야기가 섞여도 '구경은 무료'가 우선 (예: 알라딘 중고서점)
+    if any(k in category_full for k in ("서점", "책방")):
+        return "구경은 무료(구매 시 비용)"
     if flags.get("free"):
         return "후기에 무료 언급"
     if flags.get("paid"):
         return "후기에 입장료·유료 언급"
-    if any(k in category_full for k in ("서점", "책방")):
-        return "구경은 무료(구매 시 비용)"
     return "비용 확인 필요"
 
 
