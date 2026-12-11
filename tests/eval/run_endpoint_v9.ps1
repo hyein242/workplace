@@ -9,7 +9,7 @@ $cases = (Get-Content -Raw -Encoding UTF8 (Join-Path $here "cases_v9.json") | Co
 $out = Join-Path $here "results_endpoint_v9.jsonl"
 if (Test-Path $out) { Remove-Item $out }
 
-$default = "https://teumple-af723b.agent.be-myagent.ai/agent/v1/run"
+$default = "https://teumple-5d2516.agent.be-myagent.ai/agent/v1/run"
 $u = Read-Host "호출 주소를 붙여 넣고 엔터 (그냥 엔터 = $default)"
 if ([string]::IsNullOrWhiteSpace($u)) { $u = $default }
 Write-Host "호출 주소: $u"
