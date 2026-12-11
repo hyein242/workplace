@@ -72,7 +72,7 @@ RESTRICTED_LIBRARY_WORDS = ("학교",)
 # 정부 부처·연구기관·단체 안의 자료실 (12/11 8차: '성평등가족부 자료실'이 광화문 도서관 요청에 추천됨.
 # 정부서울청사 안이라 신분증·출입 절차가 필요하고 평일 낮에만 열람 가능 → 틈새 시간에 머물 곳으로 부적합).
 # 카카오 분류는 일반 '도서관'이라 이름 끝과 주소로 판단한다. 미술관·박물관 자료실(서울시립미술관 자료실 등)은 남긴다.
-ORG_LIBRARY_RE = re.compile(r"(부|처|청|위원회|연구원|연구소|공단|공사|재단|협회|회의소|진흥원)\s*(자료실|도서실|정보실)$")
+ORG_LIBRARY_RE = re.compile(r"(부|처|청|위원회|연구원|연구소|공단|공사|재단|협회|회의소|진흥원|재판소|법원)\s*(자료실|도서실|정보실|도서관)$")
 # 입주민만 쓰는 경우가 많은 아파트 단지 안 작은도서관 (12/10 측정: 'e편한세상○○아파트작은도서관')
 APARTMENT_WORDS = ("아파트", "주공", "단지")
 KID_WORDS = ("아이", "아기", "어린이", "키즈", "유아")
@@ -766,6 +766,24 @@ def _confidence(c: dict, has_request: bool) -> str:
     return level
 
 
+# 에이전트에 보낼 후보 항목: 잘리더라도 중요한 값이 먼저 가도록 순서를 정하고, 근거 키워드는 상위 6개만 보낸다
+CANDIDATE_KEY_ORDER = ("rank", "name", "confidence", "eligible", "menu_match", "walk_min", "stay_min", "walk_from_anchors",
+                       "depart_at", "cost_hint", "setting", "hours_check", "seasonal_caution", "headline",
+                       "request_match_counts", "named_review_count", "valid_review_count", "evidence_counts",
+                       "reviews", "place_url", "route_url", "phone", "category", "distance_m")
+OUT_DROP_KEYS = {"enough_time", "menu_level"}
+
+
+def _compact(c: dict) -> dict:
+    out = {k: c[k] for k in CANDIDATE_KEY_ORDER if k in c}
+    for k, v in c.items():
+        if k not in out and k not in OUT_DROP_KEYS:
+            out[k] = v
+    if isinstance(out.get("evidence_counts"), dict):
+        out["evidence_counts"] = dict(list(out["evidence_counts"].items())[:6])
+    return out
+
+
 def _rank_key(c: dict, sort: str, prefer_indoor: bool):
     # 메뉴 요청이면 조건 충족 다음으로 메뉴 가게(이름·분류 일치 → 메뉴 검색 → 그 외)를 먼저 둔다
     eligible = (0 if c["eligible"] else 1, -c.get("menu_level", 0))
@@ -961,7 +979,9 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
     for i, c in enumerate(candidates, 1):
         c["rank"] = i
     nearest = min(candidates, key=lambda c: c["distance_m"])
-    shown = candidates[:4]
+    # 에이전트가 받는 결과가 잘리지 않도록: 위 3곳이 모두 조건을 충족하면 3곳만, 아니면 4곳까지 보낸다
+    # (12/11 8차: 근거 후기 2건으로 늘린 뒤 결과가 잘려 3위 장소의 신뢰도가 에이전트에 전달되지 않음)
+    shown = candidates[:3] if len(candidates) >= 3 and all(c["eligible"] for c in candidates[:3]) else candidates[:4]
     if menus:
         rec = [c for c in shown if c["eligible"]][:3]
         # 사용자 입력은 결과에 되돌려 주지 않는다 (메뉴 이름 대신 '요청한 메뉴'라고 쓴다)
@@ -999,7 +1019,7 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         "recommended": [c["name"] for c in shown if c["eligible"]][:3],
         "note": " ".join(notes) or None,
         "nearest": {"name": nearest["name"], "walk_min": nearest["walk_min"]},
-        "candidates": shown,
+        "candidates": [_compact(c) for c in shown],
     }
 
 
