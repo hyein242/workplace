@@ -199,7 +199,7 @@ async def main():
                 "협찬·2년 초과·지시문 글 제외(근거 2건만 남음)": c1["valid_review_count"] == 2 and not any(r["url"].endswith(("/ad", "/old", "/inj1", "/inj2", "/inj3")) for r in c1["reviews"]),
                 "결과 크기 6KB 미만": len(json.dumps(data, ensure_ascii=False).encode()) < 6000,
                 "장소명 없는 글은 버리지 않고 약한 근거로 표시": (c1["valid_review_count"], c1["named_review_count"]) == (2, 1),
-                "장소명 나온 글이 앞에 정렬(대표 후기 1건)": len(c1["reviews"]) == 1 and c1["reviews"][0]["mentions_place"] is True,
+                "장소명 나온 글이 앞에 정렬(근거 후기 최대 2건)": 1 <= len(c1["reviews"]) <= 2 and c1["reviews"][0]["mentions_place"] is True,
                 "지점명 '카페 어니언 안국점' 후기 인식": c2["named_review_count"] == 1,
                 "근거 키워드 집계(조용함·창가·차)": all(c1["evidence_counts"].get(k) == 1 for k in ("조용함", "창가·전망", "차")),
                 "요청 단어별 후기 건수(조용한, 말차 → [1, 1])": c1["request_match_counts"] == [1, 1],
@@ -266,6 +266,12 @@ async def main():
             menu = await call({"anchor": "국립현대미술관 서울관", "space_type": "식사", "minutes": 60, "purposes": ["순두부찌개"]})
             menu_none = await call({"anchor": "국립현대미술관 서울관", "space_type": "식사", "minutes": 60, "purposes": ["짬뽕"]})
             menu_generic = await call({"anchor": "국립현대미술관 서울관", "space_type": "식사", "minutes": 60, "purposes": ["점심"]})
+            no_chain = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "minutes": 60, "exclude_chains": True})
+            with_chain = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "minutes": 60})
+            free_all = await call({"anchor": "국립현대미술관 서울관", "space_type": "기타", "minutes": 60, "free_only": True})
+            indoor = await call({"anchor": "국립현대미술관 서울관", "space_type": "기타", "minutes": 60, "free_only": True, "indoor_only": True})
+            skip = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "minutes": 60, "exclude_places": ["어니언", "티하우스 소격"]})
+            near5 = await call({"anchor": "국립현대미술관 서울관", "space_type": "카페", "minutes": 60, "max_walk_min": 5})
             shop = await call({"anchor": "국립현대미술관 서울관", "space_type": "소품샵", "minutes": 60, "purposes": ["식기"]})
             shop_free = await call({"anchor": "국립현대미술관 서울관", "space_type": "소품샵", "minutes": 60, "free_only": True})
             mid = await call({"anchor": "국립현대미술관 서울관", "anchor2": "북촌한옥마을", "space_type": "카페", "minutes": 60})
@@ -315,6 +321,14 @@ async def main():
                 "일반 카페 요청에서 보드게임카페 제외": "레드버튼 보드게임카페" not in json.dumps(data, ensure_ascii=False),
                 "놀거리: 보드게임카페·PC방·만화카페 함께 검색": sorted(c["name"] for c in play["candidates"]) == sorted(["레드버튼 안국점", "아이센스 PC방", "놀숲 안국점"]),
                 "놀거리: 비용 단서는 시간 요금": all(c["cost_hint"] == "이용 시 비용(시간 요금)" for c in play["candidates"]),
+                "체인점 제외: 지점명 매장(카페 어니언 안국점)을 후보 단계에서 뺌": any(c["name"] == "카페 어니언 안국점" for c in with_chain["candidates"]) and not any(c["name"] == "카페 어니언 안국점" for c in no_chain["candidates"]) and no_chain["filters"]["chains_excluded"] is True,
+                "실내만: 공원(실외)은 빼고 실내만": any(c["setting"] == "실외" for c in free_all["candidates"]) and indoor["status"] in ("OK", "NO_PLACES") and all(c["setting"] == "실내" for c in indoor.get("candidates", [])) and indoor.get("filters", {}).get("indoor_only", True),
+                "장소 제외: 이름 일부('어니언')·전체('티하우스 소격')로 뺌": any(c["name"] == "티하우스 소격" for c in with_chain["candidates"]) and not any(c["name"] in ("카페 어니언 안국점", "티하우스 소격") for c in skip["candidates"]) and skip["filters"]["places_excluded"] == 2,
+                "장소 제외: 뺀 이름은 결과에 되돌려 주지 않음": "어니언" not in json.dumps(skip, ensure_ascii=False),
+                "최대 도보: 5분 넘는 곳은 없음, 반경도 그만큼만": all(c["walk_min"] <= 5 for c in near5.get("candidates", [])) and near5["search"]["radius_m"] <= 258,
+                "근거 후기: 장소마다 최대 2건": all(len(c.get("reviews", [])) <= 2 for c in with_chain["candidates"]) and any(len(c.get("reviews", [])) == 2 for c in with_chain["candidates"] + menu["candidates"] + free_all["candidates"]),
+                "체인점 제외: 개인 가게는 그대로 남음": any(c["name"] == "티하우스 소격" for c in no_chain["candidates"]),
+                "체인점 판단: 브랜드 분류·지점명·대표 브랜드": server._is_chain({"place_name": "투썸플레이스 국립중앙박물관점", "category_name": "음식점 > 카페 > 커피전문점 > 투썸플레이스"}) and server._is_chain({"place_name": "메가MGC커피 성수역점", "category_name": "음식점 > 카페"}) and not server._is_chain({"place_name": "아비삭베이글", "category_name": "음식점 > 간식 > 제과,베이커리"}) and not server._is_chain({"place_name": "빵 전문점", "category_name": "음식점 > 간식"}),
                 "메뉴: '순두부'·'순두부찌개'로 먼저 찾고 '맛집'은 예비 검색": menu["search"]["queries"] == ["(요청 메뉴)", "(요청 메뉴)", "맛집"],
                 "메뉴: 반경을 넓혀서라도 메뉴 가게를 찾음": menu["search"]["radius_m"] > 700,
                 "메뉴: 전문점(두부전문점)·이름 일치가 1·2위": [c["name"] for c in menu["candidates"][:2]] == ["두부이야기 소격점", "북촌 순두부집"],

@@ -88,6 +88,15 @@ MENU_GENERIC_WORDS = {"식사", "밥", "맛집", "점심", "저녁", "아침", "
                       "데이트", "회식", "모임", "가성비", "배고파", "밥집", "한식", "양식", "중식", "일식"}
 MENU_SUFFIXES = ("찌개", "전골", "정식")
 MAX_MENU_TERMS = 2
+# '체인점 제외'·'개인 카페' 요청 (12/11 추가). 에이전트가 3곳을 받은 뒤 체인점을 빼서 1곳만 남던 문제 → 서버가 후보 단계에서 뺀다.
+# 판단: ① 대표 프랜차이즈 이름 ② 카카오 분류 맨 끝이 브랜드명이고 가게 이름에 그 브랜드가 들어감(예: 커피전문점 > 스타벅스)
+#       ③ 이름 끝이 '○○점'인 지점명(예: '이디야커피 용산점', '카페 어니언 안국점'). '전문점'은 지점명으로 보지 않는다.
+CHAIN_BRANDS = ("스타벅스", "투썸", "이디야", "메가커피", "메가MGC", "컴포즈", "빽다방", "할리스", "커피빈", "폴바셋",
+                "파스쿠찌", "엔제리너스", "탐앤탐스", "커피베이", "더벤티", "매머드", "바나프레소", "블루보틀", "공차",
+                "파리바게뜨", "뚜레쥬르", "던킨", "배스킨라빈스", "설빙", "카페베네", "드롭탑", "요거프레소", "텐퍼센트",
+                "감성커피", "커피에반하다", "읍천리", "하삼동", "노티드", "맥도날드", "버거킹", "롯데리아", "써브웨이")
+CHAIN_LEAF_SKIP = {"카페", "커피전문점", "제과,베이커리", "디저트카페", "음식점", "한식", "양식", "일식", "중식",
+                   "간식", "패스트푸드", "전통찻집", "테마카페", "북카페"}
 TYPE_TO_QUERY = {"카페": "카페", "서점": "서점", "갤러리": "갤러리", "공원": "공원", "식사": "맛집",
                  "도서관": "도서관", "미술관": "미술관", "박물관": "박물관", "스터디카페": "스터디카페",
                  "소품샵": "소품샵"}
@@ -180,6 +189,30 @@ def _radius_for(minutes: int | None) -> int:
     if minutes <= 60:
         return 700
     return 1200
+
+
+def _is_chain(doc: dict) -> bool:
+    """프랜차이즈·지점 매장인지 (개인 가게만 원할 때 뺀다)."""
+    name = doc.get("place_name") or ""
+    flat = re.sub(r"\s+", "", name)
+    if any(b in flat for b in CHAIN_BRANDS):
+        return True
+    parts = [p.strip() for p in (doc.get("category_name") or "").split(" > ")]
+    if len(parts) >= 4 and parts[-1] not in CHAIN_LEAF_SKIP and re.sub(r"\s+", "", parts[-1]) in flat:
+        return True
+    tokens = name.split()
+    last = tokens[-1] if tokens else ""
+    return len(tokens) >= 2 and last.endswith("점") and len(last) >= 2 and not last.endswith("전문점")
+
+
+def _flat(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or "")).lower()
+
+
+def _excluded_by_name(doc: dict, names: list[str]) -> bool:
+    """'투썸 말고', '거기 말고'처럼 사용자가 뺀 장소. 이름 일부만 말해도(예: 투썸) 그 이름이 든 가게를 뺀다."""
+    place = _flat(doc.get("place_name"))
+    return any(n and (n in place or place in n) for n in names)
 
 
 def _menu_terms(space_type: str, purposes: list[str]) -> list[str]:
@@ -402,7 +435,7 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
     # 사용자가 말한 분위기·목적 단어가 몇 건의 후기에 나오는지: 단어 자체는 돌려주지 않고 입력 순서대로 건수만
     request_match_counts = [sum(any(w and w in k["_text"] for w in group) for k in kept) for group in request_words]
     cost = _cost_flags([k["_text"] for k in kept])
-    reviews = [{key: k[key] for key in ("date", "url", "mentions_place")} for k in kept[:1]]
+    reviews = [{key: k[key] for key in ("date", "url", "mentions_place")} for k in kept[:2]]   # 근거 후기 2건
     return {"search_ok": True, "reviews": reviews,
             "valid_review_count": len(kept),
             "named_review_count": sum(k["mentions_place"] for k in kept),
@@ -687,9 +720,17 @@ def _rank_key(c: dict, sort: str, prefer_indoor: bool):
 async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
                           moods: list[str], purposes: list[str], sort: str,
                           free_only: bool = False, anchor2: str | None = None,
-                          return_by: Any = None) -> dict:
+                          return_by: Any = None, exclude_chains: bool = False,
+                          indoor_only: bool = False, exclude_places: list[str] | None = None,
+                          max_walk_min: Any = None) -> dict:
     anchor, space_type, minutes, moods, purposes, sort = _sanitize(
         anchor, space_type, minutes, moods, purposes, sort)
+    # 빼 달라고 한 장소 이름(최대 10개, 각 40자, 2글자 이상)과 최대 도보 시간(1~60분). 결과에 되돌려 주지 않는다
+    skip_names = [n for n in (_flat(x)[:40] for x in (exclude_places or [])[:10]) if len(n) >= 2]
+    try:
+        max_walk = None if max_walk_min in (None, "") else max(1, min(int(max_walk_min), 60))
+    except (TypeError, ValueError):
+        max_walk = None
     anchor2 = re.sub(r"\s+", " ", str(anchor2 or "")).strip()[:50]
     key = os.environ.get("KAKAO_REST_KEY", "").strip()
     if not key and _TEST_TRANSPORT is None:
@@ -711,6 +752,9 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
                     "message": "돌아갈 시각까지 남은 시간이 거의 없습니다."}
     cutoff = now - timedelta(days=365 * REVIEW_YEARS)
     radius = _radius_for(minutes)
+    # '걸어서 N분 이내'면 그보다 먼 곳은 찾지 않는다 (도보 계산의 역산: N분 × 67m ÷ 1.3)
+    walk_cap_m = int(max_walk * WALK_M_PER_MIN / DETOUR_FACTOR) if max_walk else MAX_RADIUS
+    radius = min(radius, walk_cap_m)
     queries, note = _plan_queries(space_type, purposes or [], free_only)
     # 거리순도 8곳을 본다: 가까운 곳 몇 곳이 조건 탈락하면 5곳만으로는 추천이 2곳으로 줄었다(12/9 합정 실측)
     pool_size = {"인기": 10}.get(sort, 8)
@@ -754,7 +798,10 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
                 d["_menu"] = d.get("_q") in menu_qs
             others = [d for d in found if d.get("id") not in anchor_ids]
             kept = [d for d in others if not _unstaffed(d) and _stayable(d, wants_kids)
-                    and (wants_kids or not any(w in (d.get("place_name") or "") for w in KID_PLACE_WORDS))]
+                    and (wants_kids or not any(w in (d.get("place_name") or "") for w in KID_PLACE_WORDS))
+                    and not (exclude_chains and _is_chain(d))           # 체인점 제외 요청
+                    and not (indoor_only and _setting(d) == "실외")      # 실내만 요청
+                    and not (skip_names and _excluded_by_name(d, skip_names))]   # 빼 달라고 한 장소
             kept = _dedupe_same_place(kept)
             if menus:   # 메뉴 가게(전문점 → 메뉴 검색)를 먼저, 같은 수준에서는 가까운 순. 후보 수를 자르기 전에 정렬한다
                 kept.sort(key=lambda d: (-_menu_level(d, menus), int(d.get("distance") or 0)))
@@ -767,8 +814,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
 
         radius_used = radius
         docs, excluded = usable(await _nearby(client, queries, base, radius))
-        if too_few(docs) and radius < MAX_RADIUS:  # 쓸 만한 곳이 적으면 한 번만 넓혀 본다
-            radius_used = min(radius * 2, MAX_RADIUS)
+        if too_few(docs) and radius < min(MAX_RADIUS, walk_cap_m):  # 쓸 만한 곳이 적으면 한 번만 넓혀 본다
+            radius_used = min(radius * 2, MAX_RADIUS, max(walk_cap_m, radius))
             docs, excluded = usable(await _nearby(client, queries, base, radius_used))
         docs = docs[:pool_size]
         if not docs:
@@ -829,6 +876,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         c["headline"] = None if request_words else _headline(c.get("evidence_counts"), free_only,
                                                                   d.get("category_name") or "")
         c["seasonal_caution"] = _seasonal_caution(c["name"], _season(now))
+        if max_walk and walk > max_walk:   # 두 장소 사이 검색은 반경으로 못 거르므로 여기서 한 번 더 확인
+            continue
         if c["name"]:
             candidates.append(c)
 
@@ -866,6 +915,8 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         "season": _season(now),
         "time_cautions": _time_cautions(now, [c["category"] for c in shown]),
         "menu_requested": bool(menus),
+        "filters": {"chains_excluded": exclude_chains, "indoor_only": indoor_only,
+                    "places_excluded": len(skip_names), "max_walk_min": max_walk},
         "search": {"queries": ["(요청 메뉴)" if q in menu_qs else q for q in queries], "radius_m": radius_used, "sort": sort, "free_only": free_only,
                    "remaining_min": minutes, "walk_basis": "직선거리×1.3 보정, 분당 67m"
                    + (f", 돌아갈 시각 여유 {RETURN_BUFFER_MIN}분" if target is not None else ""),
@@ -893,6 +944,10 @@ async def find_spaces(
     free_only: Annotated[bool | str | None, Field(description="true이면 비용 없이 머물 수 있는 공간(도서관·공원·미술관·박물관 등)을 찾음")] = False,
     anchor2: Annotated[str | None, Field(description="두 번째 기준 장소의 정식 명칭(선택). 있으면 두 장소의 가운데 지점 근처를 찾음")] = None,
     return_by: Annotated[str | None, Field(description="기준 장소로 돌아가야 하는 시각(선택). 'HH:MM' 형식. 예: 16:00. 오전·오후가 불분명하면 4:00처럼 적으면 지금 이후의 가까운 시각으로 계산")] = None,
+    exclude_chains: Annotated[bool | str | None, Field(description="true이면 프랜차이즈·지점 매장(체인점)을 후보에서 빼고 개인 가게만 찾음")] = False,
+    indoor_only: Annotated[bool | str | None, Field(description="true이면 공원·광장 같은 실외 공간을 빼고 실내만 찾음")] = False,
+    exclude_places: Annotated[list[str] | str | None, Field(description="후보에서 뺄 장소 이름 목록(최대 10개). 예: '투썸 말고' → [\"투썸\"], '거기 말고' → 앞 답변의 장소 이름들")] = None,
+    max_walk_min: Annotated[int | str | None, Field(description="최대 도보 시간(분, 1~60). 예: '걸어서 10분 이내' → 10")] = None,
 ) -> dict:
     """기준 장소(또는 두 기준 장소의 가운데 지점) 근처 머물 공간 후보(최대 6곳)와 후보별 최근 2년 이내 블로그 후기를 조회합니다.
 
@@ -909,12 +964,17 @@ async def find_spaces(
     as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
     moods_l, purposes_l = as_list(moods), as_list(purposes)
     free = free_only is True or str(free_only).strip().lower() in ("true", "1", "yes", "y", "예", "네")
-    texts = [str(anchor or ""), str(anchor2 or ""), str(return_by or ""), str(space_type or ""), str(sort or ""), str(minutes or ""), str(free_only or "")] + [str(x) for x in moods_l + purposes_l]
+    yes = lambda v: v is True or str(v).strip().lower() in ("true", "1", "yes", "y", "예", "네")
+    no_chain, indoor = yes(exclude_chains), yes(indoor_only)
+    skip_l = as_list(exclude_places)
+    texts = [str(anchor or ""), str(anchor2 or ""), str(return_by or ""), str(space_type or ""), str(sort or ""), str(minutes or ""), str(free_only or ""), str(exclude_chains or ""),
+             str(indoor_only or ""), str(max_walk_min or "")] + [str(x) for x in moods_l + purposes_l + skip_l]
     try:
         if any(_suspicious(_clean(t)) for t in texts):
             result = {"status": "INVALID_INPUT", "message": "입력값에 검색 조건이 아닌 문장이 포함되어 검색하지 않았습니다."}
         else:
-            result = await run_find_spaces(anchor, space_type, minutes, moods_l, purposes_l, sort, free, anchor2, return_by)
+            result = await run_find_spaces(anchor, space_type, minutes, moods_l, purposes_l, sort, free, anchor2, return_by,
+                                           no_chain, indoor, skip_l, max_walk_min)
     except KakaoAuthError:
         result = {"status": "API_ERROR", "message": "장소 검색 서비스(카카오 API) 인증에 실패해 지금은 검색할 수 없습니다."}
     except Exception as e:  # 예상 못 한 오류도 에이전트가 멈추지 않게 상태로 돌려준다
