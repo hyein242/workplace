@@ -468,10 +468,16 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
             "_text": text,
             "date": dt.astimezone(KST).strftime("%Y-%m-%d"),
             "url": _safe_url(d.get("url", "")),
-            "mentions_place": _mentions_place(name, text),
+            # 그 장소를 다룬 글인지: 제목에 장소 이름이 있어야 한다. 본문에만 나오면 근처 랜드마크로 언급한 다른 가게 글일 수 있다
+            "mentions_place": _mentions_place(name, title),
             "evidence": _evidence(text),
         })
-    kept.sort(key=lambda k: (not k["mentions_place"], -len(k["evidence"])))  # 장소명이 나오고 근거가 많은 글을 앞으로
+    # 제목에 장소 이름이 없는 글(다른 가게 후기, 랜드마크로만 언급한 글, 여러 가게 모음 글)은 근거와 건수에서 뺀다 (12/11 시연에서 발견)
+    named = [k for k in kept if k["mentions_place"]]
+    if len(named) < len(kept):
+        excluded["no_place_name"] = len(kept) - len(named)
+    kept = named
+    kept.sort(key=lambda k: -len(k["evidence"]))  # 근거 키워드가 많은 글을 앞으로
     if page_client is not None and kept:
         # 화면에 근거로 보일 앞쪽 글의 원문에서 체험단 배너를 확인하고, 걸리면 근거와 건수에서 뺀다
         head = kept[:PAGE_CHECK_MAX]
