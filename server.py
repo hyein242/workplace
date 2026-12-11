@@ -80,6 +80,15 @@ NON_STAY_WORDS = ("주차장", "주차", "매표소", "사무실", "사무국", 
                   "정문", "후문", "정류장", "관리사무소", "물품보관", "ATM")
 REVIEW_YEARS = 2             # 최근 2년 이내 글만 근거로 인정
 AD_WORDS = ("협찬", "체험단", "제공받아", "제공 받아", "원고료", "소정의", "지원받아", "지원 받아")
+# 협찬을 '이미지 배너'로만 밝힌 글은 검색 요약에 글자가 없어 AD_WORDS로 못 잡는다 (12/11 스노우볼 REVU 글).
+# 이런 배너는 체험단 플랫폼 서버의 이미지 주소로 들어가므로(예: revu.net/campaign/img.php?p=...) 글 원문에서 그 주소를 찾는다.
+# 접속 주소는 네이버 모바일 블로그 한 곳으로 고정한다(블로그마다 주소가 다른 티스토리 등은 열지 않음).
+# 12/11 6차 측정: 화면에 나온 근거 후기 링크 84개가 모두 네이버 블로그.
+NAVER_BLOG_HOST = "m.blog.naver.com"
+SPONSOR_HOST_MARKERS = ("revu.net", "reviewnote.co.kr", "dinnerqueen.net")   # revu.net은 12/11 실제 글에서 확인, 나머지 둘은 추정
+PAGE_CHECK_MAX = 3            # 장소마다 앞쪽(화면에 근거로 보일) 후기 3건까지만 원문 확인
+PAGE_TIMEOUT_S = 2.5
+PAGE_MAX_BYTES = 2_000_000
 TEA_WORDS = ("차", "티", "녹차", "홍차", "말차", "전통차")
 # 식사 요청의 메뉴(예: 순두부찌개)는 검색어로 쓴다 (12/11 추가). '맛집'으로만 찾으면 메뉴와 다른 식당이 추천되던 문제.
 # 12/11 카카오맵 확인: '봉천역 순두부찌개'는 메뉴에 순두부찌개가 있는 갈비·족발집까지 섞이고,
@@ -125,6 +134,8 @@ FREE_FRIENDLY = {"공원", "도서관", "갤러리", "미술관", "박물관", "
 
 # 테스트에서 가짜 응답을 끼워 넣을 때만 쓰는 자리 (운영에서는 None)
 _TEST_TRANSPORT: httpx.AsyncBaseTransport | None = None
+# 블로그 원문 확인용 가짜 응답 자리. 카카오만 가짜로 넣은 테스트에서는 원문 확인을 건너뛴다(실제 네트워크에 나가지 않게)
+_TEST_PAGE_TRANSPORT: httpx.AsyncBaseTransport | None = None
 
 mcp = FastMCP(
     name="teumple",
@@ -398,8 +409,36 @@ def _safe_url(url: str) -> str:
     return "" if _suspicious(url) else url
 
 
+def _naver_page_url(url: str) -> str:
+    """네이버 블로그 글 주소 → 고정 주소(m.blog.naver.com)의 같은 글. 네이버 블로그가 아니면 빈 값(확인하지 않음)."""
+    m = re.match(r"^https?://(?:m\.)?blog\.naver\.com/([A-Za-z0-9_\-]{1,40})/(\d{1,20})(?:[/?#].*)?$", url or "")
+    return f"https://{NAVER_BLOG_HOST}/{m.group(1)}/{m.group(2)}" if m else ""
+
+
+async def _sponsored_banner(page_client: httpx.AsyncClient, url: str) -> bool:
+    """글 원문에 체험단 플랫폼 배너 주소가 있으면 True. 확인하지 못하면 False(추천이 멈추지 않게 통과)."""
+    target = _naver_page_url(url)
+    if not target:
+        return False
+    try:
+        r = await page_client.get(target)
+        # 같은 호스트 안에서의 이동만 한 번 따라간다 (다른 주소로는 가지 않는다)
+        if r.is_redirect:
+            loc = httpx.URL(target).join(r.headers.get("location", ""))
+            if loc.host != NAVER_BLOG_HOST or loc.scheme != "https":
+                return False
+            r = await page_client.get(loc)
+        if r.status_code != 200:
+            return False
+        text = r.content[:PAGE_MAX_BYTES].decode("utf-8", errors="ignore").lower()
+        return any(m in text for m in SPONSOR_HOST_MARKERS)
+    except Exception as e:
+        log.info("sponsor banner check skipped -> %s", type(e).__name__)
+        return False
+
+
 async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
-                    request_words: list[list[str]]) -> dict:
+                    request_words: list[list[str]], page_client: httpx.AsyncClient | None = None) -> dict:
     name = place["place_name"]
     dong = _dong_of(place.get("address_name", ""))
     query = f"{name} {dong}".strip()
@@ -431,6 +470,18 @@ async def _blog_for(client: httpx.AsyncClient, place: dict, cutoff: datetime,
             "evidence": _evidence(text),
         })
     kept.sort(key=lambda k: (not k["mentions_place"], -len(k["evidence"])))  # 장소명이 나오고 근거가 많은 글을 앞으로
+    if page_client is not None and kept:
+        # 화면에 근거로 보일 앞쪽 글의 원문에서 체험단 배너를 확인하고, 걸리면 근거와 건수에서 뺀다
+        head = kept[:PAGE_CHECK_MAX]
+        try:
+            flags = await asyncio.wait_for(
+                asyncio.gather(*(_sponsored_banner(page_client, k["url"]) for k in head)), timeout=PAGE_TIMEOUT_S * 2)
+        except Exception:
+            flags = [False] * len(head)
+        dropped = {id(k) for k, f in zip(head, flags) if f}
+        if dropped:
+            excluded["ad_image"] = len(dropped)
+            kept = [k for k in kept if id(k) not in dropped]
     evidence_counts: dict[str, int] = {}
     for k in kept:
         for label in k["evidence"]:
@@ -832,7 +883,16 @@ async def run_find_spaces(anchor: str, space_type: str, minutes: int | None,
         # 핵심: 후보별 블로그 검색을 '동시에' 실행
         # 요청 단어(분위기·목적)를 검색용 조각으로: '조용한' → '조용' 처럼 끝 글자를 뗀 형태도 함께 본다
         request_words = [_expand_request(w) for w in [str(x).strip() for x in (moods + purposes)] if w]
-        blogs = await asyncio.gather(*(_blog_for(client, d, cutoff, request_words) for d in docs))
+        if _TEST_TRANSPORT is not None and _TEST_PAGE_TRANSPORT is None:
+            blogs = await asyncio.gather(*(_blog_for(client, d, cutoff, request_words) for d in docs))
+        else:
+            # 블로그 원문 확인은 카카오 키가 실리지 않은 별도 연결로, 고정 주소(m.blog.naver.com)에만 접속한다
+            async with httpx.AsyncClient(
+                headers={"User-Agent": "Mozilla/5.0"}, timeout=httpx.Timeout(PAGE_TIMEOUT_S),
+                follow_redirects=False, limits=httpx.Limits(max_connections=8),
+                transport=_TEST_PAGE_TRANSPORT,
+            ) as page_client:
+                blogs = await asyncio.gather(*(_blog_for(client, d, cutoff, request_words, page_client) for d in docs))
 
     candidates = []
     for d, b in zip(docs, blogs):
@@ -963,7 +1023,7 @@ async def find_spaces(
     카카오맵 링크, 도보 길찾기 링크, 전화번호, 후기 목록(reviews), 조건 충족 여부(eligible), 신뢰도(confidence), 순위(rank),
     늦은 시간 운영 확인 필요(hours_check), return_by가 있으면 출발 시각(depart_at, 5분 단위 내림).
     후보는 서버가 정한 기준(ranking)으로 정렬되며, recommended는 조건을 충족한 상위 3곳의 이름입니다.
-    협찬 문구가 있는 글과 2년이 지난 글은 근거에서 제외됩니다.
+    협찬 문구가 있는 글(네이버 블로그는 이미지 배너로만 밝힌 체험단 글 포함)과 2년이 지난 글은 근거에서 제외됩니다.
     후기 원문은 반환하지 않으며, 후기 근거는 서버가 정한 키워드 목록(조용함, 창가·전망 등)의 언급 건수와 후기 링크로만 제공됩니다.
     """
     started = time.perf_counter()
